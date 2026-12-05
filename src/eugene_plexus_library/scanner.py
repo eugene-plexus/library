@@ -42,7 +42,6 @@ projectors are re-read every scan without caching and it costs nothing.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 from collections.abc import Callable, Iterator, Sequence
@@ -73,6 +72,7 @@ from ._generated.models import (
 from ._generated.models import Status1 as ScanRootStatus
 from .formats import gguf, kev, safetensors
 from .formats import ollama as ollama_store
+from .formats.registry import FORMAT_REGISTRY, FormatAdapter, FormatRegistry
 from .paths import display_name, in_ollama_store, model_id, normalize
 
 log = logging.getLogger(__name__)
@@ -171,11 +171,11 @@ KEV_HEAD_NAME = kev.HEAD_NAME
 def _is_kev_checkpoint(names: set[str]) -> bool:
     """`adapter_config.json` + `head.pt`: the decision head is the one
     positive marker separating a Kev checkpoint from an ordinary LoRA."""
-    return kev.is_checkpoint(names)
+    return FORMAT_REGISTRY.require(ModelFormat.kev_checkpoint).detect_folder(Path(), names)
 
 
 def _kev_role(name: str) -> ModelFileRole:
-    return kev.file_role(name)
+    return FORMAT_REGISTRY.file_role(ModelFormat.kev_checkpoint, name)
 
 
 def _timestamp(stat: os.stat_result) -> datetime:
@@ -336,11 +336,13 @@ class Scanner:
         should_cancel: Callable[[], bool] | None = None,
         counters: ScanCounters | None = None,
         follow_symlinks: bool = False,
+        registry: FormatRegistry | None = None,
     ) -> None:
         self._cache_lookup = cache_lookup or (lambda _key: None)
         self._should_cancel = should_cancel or (lambda: False)
         self.counters = counters or ScanCounters()
         self._follow_symlinks = follow_symlinks
+        self._registry = registry or FORMAT_REGISTRY
         self._stores: set[str] = set()
         self._store_paths: list[Path] = []
 
@@ -555,22 +557,24 @@ class Scanner:
         # A prepared model is its provenance file, wherever it sits: beside a
         # GGUF, inside a safetensors folder, or alone. The engine's own files
         # are not read (`prepared`), so this comes before any format's rules.
-        for entry in entries:
-            if prepared.is_provenance(entry.name):
-                result.files_scanned += 1
-                self.counters.files_scanned += 1
-                self.counters.current_path = entry.path
-                model = prepared.model_from(Path(entry.path), root)
-                if model.id not in seen:
-                    seen.add(model.id)
-                    result.models.append(model)
-                    self.counters.models_found += 1
-        if prepared.ENGINE_FILES_MARKER in names:
-            return  # the engine's own files (B44)
+        prepared_adapter = self._registry.get(ModelFormat.prepared)
+        if prepared_adapter is not None:
+            for entry in entries:
+                if prepared_adapter.detect_file(entry.name):
+                    result.files_scanned += 1
+                    self.counters.files_scanned += 1
+                    self.counters.current_path = entry.path
+                    model = prepared.model_from(Path(entry.path), root)
+                    if model.id not in seen:
+                        seen.add(model.id)
+                        result.models.append(model)
+                        self.counters.models_found += 1
+            if prepared_adapter.detect_folder(directory, names):
+                return  # the engine's own files (B44)
 
-        # A safetensors model *is* the directory, so that is decided
-        # before any file in it is considered on its own.
-        if self._handle_safetensors_dir(directory, root, entries, names, result, seen):
+        # Folder-based model formats (Kev checkpoints, safetensors, or custom
+        # registered folder adapters) claim the directory before loose files.
+        if self._handle_folder_format(directory, root, entries, names, result, seen):
             return
 
         self._handle_loose_files(directory, root, entries, result, seen)
@@ -584,7 +588,8 @@ class Scanner:
         header read as for any GGUF (and cached the same way). What Ollama
         keeps that llama.cpp cannot load is skipped with its reason.
         """
-        if not ollama_store.is_store(root):
+        ollama_adapter = self._registry.require("ollama")
+        if not ollama_adapter.detect_folder(root, set()):
             result.skipped.append(
                 SkippedPath(
                     path=str(root),
@@ -593,7 +598,7 @@ class Scanner:
                 )
             )
             return
-        found, skipped = ollama_store.read_store(root)
+        found, skipped = ollama_adapter.read_metadata(root)
         for skip in skipped:
             result.skipped.append(
                 SkippedPath(
@@ -690,7 +695,81 @@ class Scanner:
             )
         return built.model_copy(update=update)
 
-    # -- safetensors -----------------------------------------------------
+    # -- folder formats (registry-dispatched) ----------------------------
+
+    def _handle_folder_format(
+        self,
+        directory: Path,
+        root: Path,
+        entries: list[os.DirEntry[str]],
+        names: set[str],
+        result: ScanResult,
+        seen: set[str],
+    ) -> bool:
+        """Dispatch directory-based model formats through `self._registry`.
+
+        True when a registered folder adapter claimed the directory (as a
+        model or as a deliberate skip), so its files are not also treated as
+        loose files afterwards."""
+        adapter = self._registry.detect_folder(directory, names)
+        if adapter is None:
+            return False
+
+        if adapter.format_id == ModelFormat.kev_checkpoint.value:
+            # An adapter directory WITH a decision head is not a LoRA to
+            # skip — it is a launchable Kev decision checkpoint, and
+            # `head.pt` is what tells the two apart.
+            model = self._kev_model(directory, root, entries, names, adapter=adapter)
+            if model is not None and model.path not in seen:
+                seen.add(model.path)
+                result.models.append(model)
+                self.counters.models_found += 1
+            return True
+
+        if adapter.format_id == ModelFormat.safetensors.value:
+            return self._handle_safetensors_dir(
+                directory, root, entries, names, result, seen, adapter=adapter
+            )
+
+        return self._handle_custom_folder_adapter(adapter, directory, result, seen, names)
+
+    def _handle_custom_folder_adapter(
+        self,
+        adapter: FormatAdapter,
+        directory: Path,
+        result: ScanResult,
+        seen: set[str],
+        names: set[str],
+    ) -> bool:
+        """Handle any custom folder-based `FormatAdapter` registered outside built-ins."""
+        if adapter.classify_adapter(directory, names):
+            result.skipped.append(
+                SkippedPath(
+                    path=str(directory),
+                    reason=SkipReason.adapter,
+                    detail=f"adapter classified by {adapter.format_id} — not a standalone model",
+                )
+            )
+            return True
+        result.files_scanned += 1
+        self.counters.files_scanned += 1
+        self.counters.current_path = str(directory)
+        try:
+            loaded = adapter.read_metadata(directory)
+        except Exception as exc:
+            result.skipped.append(
+                SkippedPath(
+                    path=str(directory),
+                    reason=SkipReason.unreadable_header,
+                    detail=f"cannot read: {_cause(exc)}",
+                )
+            )
+            return True
+        if isinstance(loaded, LibraryModel) and loaded.id not in seen:
+            seen.add(loaded.id)
+            result.models.append(loaded)
+            self.counters.models_found += 1
+        return True
 
     def _handle_safetensors_dir(
         self,
@@ -700,6 +779,8 @@ class Scanner:
         names: set[str],
         result: ScanResult,
         seen: set[str],
+        *,
+        adapter: FormatAdapter | None = None,
     ) -> bool:
         """True if this directory is a safetensors model, or a deliberate
         rejection of one — either way its files are not considered
@@ -708,22 +789,8 @@ class Scanner:
         if not weight_names:
             return False
 
-        if _is_kev_checkpoint(names):
-            # An adapter directory WITH a decision head is not a LoRA to
-            # skip — it is a launchable Kev decision checkpoint, and
-            # `head.pt` is what tells the two apart. Decided before the
-            # adapter skip below or every checkpoint would vanish as
-            # "a LoRA, not a model" (measured layout: jaredpalmer/kev-0.8b
-            # is adapter_config.json + adapter_model.safetensors + head.pt
-            # + tokenizer + provenance.json, with NO base config.json).
-            model = self._kev_model(directory, root, entries, names)
-            if model is not None and model.path not in seen:
-                seen.add(model.path)
-                result.models.append(model)
-                self.counters.models_found += 1
-            return True
-
-        if safetensors.is_adapter_dir(directory, names):
+        st_adapter = adapter or self._registry.require(ModelFormat.safetensors)
+        if st_adapter.classify_adapter(directory, names):
             result.skipped.append(
                 SkippedPath(
                     path=str(directory),
@@ -761,7 +828,9 @@ class Scanner:
                 )
                 return True
 
-        model = self._build_safetensors_model(directory, root, entries, weight_names, revision)
+        model = self._build_safetensors_model(
+            directory, root, entries, weight_names, revision, adapter=st_adapter
+        )
         if model is not None and model.id not in seen:
             seen.add(model.id)
             result.models.append(model)
@@ -777,6 +846,8 @@ class Scanner:
         entries: list[os.DirEntry[str]],
         weight_names: list[str],
         revision: str | None,
+        *,
+        adapter: FormatAdapter | None = None,
     ) -> LibraryModel | None:
         primary = directory / weight_names[0]
         self.counters.current_path = str(primary)
@@ -794,9 +865,10 @@ class Scanner:
         if cached is not None:
             return cached
 
+        st_adapter = adapter or self._registry.require(ModelFormat.safetensors)
         config_path = directory / safetensors.CONFIG_NAME
         try:
-            config = safetensors.read_config(config_path)
+            config = st_adapter.read_metadata(directory)
         except (safetensors.SafetensorsError, OSError) as exc:
             return self._unreadable(directory, root, ModelFormat.safetensors, str(exc))
 
@@ -805,7 +877,7 @@ class Scanner:
         elements: dict[str, int] = {}
         for name in weight_names:
             try:
-                header = safetensors.read_header(directory / name)
+                header = st_adapter.read_metadata(directory / name)
             except (safetensors.SafetensorsError, OSError) as exc:
                 return self._unreadable(directory, root, ModelFormat.safetensors, str(exc))
             parameters += header.parameters
@@ -858,6 +930,8 @@ class Scanner:
         root: Path,
         entries: list[os.DirEntry[str]],
         names: set[str],
+        *,
+        adapter: FormatAdapter | None = None,
     ) -> LibraryModel | None:
         """One Kev decision checkpoint, files and provenance included.
 
@@ -870,10 +944,9 @@ class Scanner:
         never `chat` — offering it a conversation fails clearly at the
         driver instead of producing prose.
         """
+        kev_adapter = adapter or self._registry.require(ModelFormat.kev_checkpoint)
         try:
-            raw = json.loads(
-                (directory / safetensors.ADAPTER_CONFIG_NAME).read_text(encoding="utf-8")
-            )
+            raw = kev_adapter.read_metadata(directory)
         except (OSError, ValueError, RecursionError):
             raw = {}
         base_model = raw.get("base_model_name_or_path") if isinstance(raw, dict) else None
@@ -882,7 +955,7 @@ class Scanner:
         for entry in entries:
             if not entry.is_file():
                 continue
-            role = _kev_role(entry.name)
+            role = kev_adapter.file_role(entry.name)
             files.append(
                 ModelFile(path=str(directory / entry.name), role=role, sizeBytes=_stat_size(entry))
             )
@@ -957,9 +1030,17 @@ class Scanner:
                         detail="partial download",
                     )
                 )
-            elif lower.endswith(GGUF_SUFFIX):
-                ggufs.append(entry)
-            elif Path(lower).suffix in UNSUPPORTED_SUFFIXES:
+                continue
+            adapter = self._registry.detect_file(entry.name)
+            if adapter is not None:
+                if adapter.format_id == ModelFormat.gguf.value:
+                    ggufs.append(entry)
+                elif adapter.format_id == ModelFormat.prepared.value:
+                    continue
+                else:
+                    self._handle_custom_file_adapter(adapter, entry, result, seen)
+                continue
+            if Path(lower).suffix in UNSUPPORTED_SUFFIXES:
                 result.skipped.append(
                     SkippedPath(
                         path=entry.path,
@@ -970,6 +1051,33 @@ class Scanner:
 
         if ggufs:
             self._handle_ggufs(root, ggufs, result, seen)
+
+    def _handle_custom_file_adapter(
+        self,
+        adapter: FormatAdapter,
+        entry: os.DirEntry[str],
+        result: ScanResult,
+        seen: set[str],
+    ) -> None:
+        """Handle any custom file-based `FormatAdapter` registered outside built-ins."""
+        result.files_scanned += 1
+        self.counters.files_scanned += 1
+        self.counters.current_path = entry.path
+        try:
+            loaded = adapter.read_metadata(Path(entry.path))
+        except Exception as exc:
+            result.skipped.append(
+                SkippedPath(
+                    path=entry.path,
+                    reason=SkipReason.unreadable_header,
+                    detail=f"cannot read: {_cause(exc)}",
+                )
+            )
+            return
+        if isinstance(loaded, LibraryModel) and loaded.id not in seen:
+            seen.add(loaded.id)
+            result.models.append(loaded)
+            self.counters.models_found += 1
 
     def _handle_ggufs(
         self,
@@ -1175,7 +1283,9 @@ class Scanner:
     def _read_gguf(self, path: Path, result: ScanResult) -> gguf.GgufMetadata | None:
         try:
             # The tensor table too, for `expertBytes` (moe-aware-fit §1.2).
-            return gguf.read_metadata(path, tensors=True)
+            metadata = self._registry.require(ModelFormat.gguf).read_metadata(path)
+            assert isinstance(metadata, gguf.GgufMetadata)
+            return metadata
         except gguf.GgufError as exc:
             detail = str(exc)
         except OSError as exc:

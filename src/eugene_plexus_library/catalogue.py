@@ -67,7 +67,8 @@ from ._generated.models import (
     ModelStatus,
     QuantSource,
 )
-from .formats import gguf, kev, safetensors
+from .formats import gguf, safetensors
+from .formats.registry import FORMAT_REGISTRY
 from .hub import FileMetadata, RepoInfo
 from .store import StateStore
 
@@ -123,20 +124,7 @@ class _Group:
 
 
 def _role_for(path: str, fmt: ModelFormat, *, index: int) -> ModelFileRole:
-    name = PurePosixPath(path).name.lower()
-    if fmt is ModelFormat.kev_checkpoint:
-        return kev.file_role(name)
-    if fmt is ModelFormat.gguf:
-        return ModelFileRole.weights if index == 0 else ModelFileRole.shard
-    if name.endswith(".safetensors"):
-        return ModelFileRole.weights if index == 0 else ModelFileRole.shard
-    if name.endswith(".index.json"):
-        return ModelFileRole.index
-    if "tokenizer" in name or name in ("vocab.json", "merges.txt"):
-        return ModelFileRole.tokenizer
-    if name.endswith(".json") or name.endswith(".jinja"):
-        return ModelFileRole.config
-    return ModelFileRole.other
+    return FORMAT_REGISTRY.file_role(fmt, path, index=index)
 
 
 def _to_catalogue_file(meta: FileMetadata, role: ModelFileRole) -> CatalogueFile:
@@ -225,9 +213,10 @@ def _gguf_groups(
     drafts: list[FileMetadata] = []
     other: list[FileMetadata] = []
 
+    gguf_adapter = FORMAT_REGISTRY.require(ModelFormat.gguf)
     for meta in files:
         path = PurePosixPath(meta.path)
-        if path.suffix.lower() != ".gguf":
+        if not gguf_adapter.detect_file(meta.path):
             continue
 
         # A projector belongs to the model beside it, is 0.9-1.8 GB, and
@@ -303,7 +292,9 @@ def _safetensors_groups(
 
     candidates: list[_Group] = []
     for directory, members in by_directory.items():
-        checkpoint = kev.is_checkpoint({PurePosixPath(m.path).name for m in members})
+        member_names = {PurePosixPath(m.path).name for m in members}
+        detected = FORMAT_REGISTRY.detect_folder(Path(directory), member_names)
+        checkpoint = detected is not None and detected.model_format is ModelFormat.kev_checkpoint
         if not checkpoint:
             other.extend(m for m in members if _name(m.path) in _DOC_NAMES)
             members = [
@@ -321,10 +312,15 @@ def _safetensors_groups(
             continue
         label = repo.split("/")[-1] if directory in (".", "") else PurePosixPath(directory).name
         members.sort(key=lambda m: (not m.path.lower().endswith(".safetensors"), m.path))
+        group_format = (
+            detected.model_format
+            if checkpoint and detected is not None and detected.model_format is not None
+            else ModelFormat.safetensors
+        )
         candidates.append(
             _Group(
                 label=label,
-                format=ModelFormat.kev_checkpoint if checkpoint else ModelFormat.safetensors,
+                format=group_format,
                 files=members,
                 shard_total=len(weights) if len(weights) > 1 and not checkpoint else None,
             )
@@ -349,7 +345,7 @@ def _owned(group: _Group, store: StateStore) -> AlreadyOwned | None:
     if weights is None:
         return None
     wanted = _name(weights.path)
-    if group.format in (ModelFormat.safetensors, ModelFormat.kev_checkpoint):
+    if FORMAT_REGISTRY.is_folder_format(group.format):
         return _owned_folder(group, wanted, store)
     for model in store.list_models():
         if model.status is not ModelStatus.present or model.ollama is not None:
@@ -748,33 +744,7 @@ def build_search_result(
     repo = str(entry.get("id") or entry.get("modelId") or "")
     tags = [t for t in (entry.get("tags") or []) if isinstance(t, str)]
 
-    formats: list[ModelFormat] = []
-    if "gguf" in tags or entry.get("library_name") == "gguf":
-        formats.append(ModelFormat.gguf)
-    # `mlx-community` repos are tagged `mlx` with `library_name: "mlx"`
-    # and usually NOT `transformers` — but on disk they are safetensors
-    # directories, which is the format vocabulary this catalogue speaks.
-    # Without this clause every MLX conversion came back `formats: []`
-    # and a `format=safetensors` search filtered them all out.
-    if (
-        "safetensors" in tags
-        or "mlx" in tags
-        or entry.get("library_name") in ("transformers", "mlx")
-    ):
-        formats.append(ModelFormat.safetensors)
-
-    siblings = entry.get("siblings")
-    if isinstance(siblings, list):
-        listed = [
-            FileMetadata(path=s["rfilename"], size=0)
-            for s in siblings
-            if isinstance(s, dict) and isinstance(s.get("rfilename"), str)
-        ]
-        groups, _ = _safetensors_groups(listed, repo=repo)
-        if any(g.format is ModelFormat.kev_checkpoint for g in groups):
-            if not any(g.format is ModelFormat.safetensors for g in groups):
-                formats = [fmt for fmt in formats if fmt is not ModelFormat.safetensors]
-            formats.append(ModelFormat.kev_checkpoint)
+    formats = FORMAT_REGISTRY.detect_search_formats(entry)
 
     gated_raw = entry.get("gated")
     gated = (
