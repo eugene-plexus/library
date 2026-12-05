@@ -13,7 +13,10 @@
       "sha256": "291d6e51414837e02dc776428d9952f1b181440c7f3b2a20ce88f0f6fcdbeb53"
     },
     "src/eugene_plexus_library/_http.py": {
-      "sha256": "e7c8ac16b56dfdc312da5712a106dd322c3b51d7151619064344e6c7362b46a9"
+      "sha256": "e011d3a7a83b7e39d9cf1a4dd53394f8d6f24d6e71cb3aa9f79e995ca691bee6"
+    },
+    "src/eugene_plexus_library/_machine_transport.py": {
+      "sha256": "de0bf6c1063a6aecd87ecccafe940c6db46673ce45a4a0dbd8748fa7ae0f17c6"
     },
     "src/eugene_plexus_library/gpu_probe.py": {
       "sha256": "4cfc268ebe5fbdd4315c209d8c5d4652f6458155bf1c81a8ae3824e469d3e083"
