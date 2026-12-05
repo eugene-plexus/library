@@ -70,7 +70,7 @@ from .folders import (
     folders_from_paths,
     validate_folders,
 )
-from .paths import is_within, normalize, real_within
+from .paths import in_ollama_store, is_within, normalize, ollama_store_refusal, real_within
 
 log = logging.getLogger(__name__)
 
@@ -748,18 +748,10 @@ class ConfigStore:
             )
         stores = self.ollama_roots()
         for folder in folders:
-            store = next(
-                (s for s in stores if is_within(folder.path, s) or real_within(folder.path, s)),
-                None,
-            )
+            store = in_ollama_store(folder.path, stores)
             if store is not None:
-                relation = "in" if is_within(folder.path, store) else "a link into"
                 folder.readOnly = True
-                folder.readOnlyReason = (
-                    f"{folder.path} is {relation} the Ollama model store {store}. "
-                    "Ollama manages the files there, and the Library never writes there. "
-                    "Choose another folder."
-                )
+                folder.readOnlyReason = ollama_store_refusal(folder.path, store)
                 try:
                     list(Path(folder.path).iterdir())
                 except OSError as exc:

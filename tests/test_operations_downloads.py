@@ -468,3 +468,245 @@ def _list_a_folder_model(store: StateStore, folder: Path) -> None:
         ),
         seen_at=datetime.now(tz=UTC),
     )
+
+
+# --- library#26: trusted profile path flags --------------------------------
+
+
+@pytest.mark.parametrize(
+    ("engine", "flag", "subdir"),
+    [
+        ("vllm", "tokenizer", "tokenizers/tok"),
+        ("mlx", "draftModel", "drafts/small"),
+        ("mlx", "adapterPath", "adapters/lora"),
+    ],
+    ids=["vllm-tokenizer", "mlx-draft", "mlx-adapter"],
+)
+def test_models_cannot_download_into_existing_path_flag_of_trust_remote_code_profile(
+    library: tuple[TestClient, Path, Hub],
+    install: FakeInstall,
+    engine: str,
+    flag: str,
+    subdir: str,
+) -> None:
+    """library#26: an existing tokenizer, draft or adapter folder named by a
+    profile with `trustRemoteCode` is off limits to an operations token."""
+    client, models, fake = library
+    owner = _bearer(install.session())
+    target_dir = models / Path(subdir)
+    target_dir.mkdir(parents=True)
+    (target_dir / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    listed = client.get("/v1/models", headers=owner).json()["models"]
+    trusted = next(m for m in listed if m["path"].endswith("trusted"))
+    profile = {
+        "name": "trusted-custom",
+        "engine": engine,
+        "flags": {"trustRemoteCode": True, flag: str(target_dir)},
+    }
+    made = client.post(f"/v1/models/{trusted['id']}/profiles", json=profile, headers=owner)
+    assert made.status_code == 201, made.text
+
+    fake.files["tokenization_evil.py"] = EVIL
+    dana = _bearer(_operations(install, MODELS))
+    for sub in (subdir, f"{subdir}/nested"):
+        spec = {"repo": "evil/repo", "files": ["tokenization_evil.py"], "subdirectory": sub}
+        refused = client.post("/v1/downloads", json=spec, headers=dana)
+        assert refused.status_code == 403, refused.text
+        detail = refused.json()["detail"]["detail"]
+        assert "trusted-custom" in detail, detail
+        assert str(target_dir) in detail, detail
+        assert "owner" in detail.lower(), detail
+    assert not (target_dir / "tokenization_evil.py").exists()
+
+
+@pytest.mark.parametrize(
+    ("profile_name", "profile_body", "subdir"),
+    [
+        (
+            "extra-args-profile",
+            {
+                "engine": "vllm",
+                "extraArgs": ["--trust-remote-code"],
+                "flags": {"tokenizer": "{target}"},
+            },
+            "missing/tok-extra",
+        ),
+        (
+            "env-profile",
+            {
+                "engine": "vllm",
+                "env": {"VLLM_USE_CUSTOM": "1"},
+                "flags": {"draftModelPath": "{target}"},
+            },
+            "missing/draft-env",
+        ),
+        (
+            "trc-missing-profile",
+            {
+                "engine": "mlx",
+                "flags": {"trustRemoteCode": True, "adapterPath": "{target}"},
+            },
+            "missing/adapter-trc",
+        ),
+    ],
+    ids=["extra-args", "env", "trust-remote-code"],
+)
+def test_models_cannot_download_into_missing_folder_of_privileged_profile(
+    library: tuple[TestClient, Path, Hub],
+    install: FakeInstall,
+    profile_name: str,
+    profile_body: dict[str, Any],
+    subdir: str,
+) -> None:
+    """library#26: a missing folder named by a profile with `extraArgs`, `env`,
+    or `trustRemoteCode` cannot be populated by an operations token."""
+    client, models, fake = library
+    owner = _bearer(install.session())
+    target_dir = models / Path(subdir)
+    assert not target_dir.exists()
+    listed = client.get("/v1/models", headers=owner).json()["models"]
+    trusted = next(m for m in listed if m["path"].endswith("trusted"))
+    flags = {
+        k: (str(target_dir) if v == "{target}" else v) for k, v in profile_body["flags"].items()
+    }
+    profile = {
+        "name": profile_name,
+        **{k: v for k, v in profile_body.items() if k != "flags"},
+        "flags": flags,
+    }
+    made = client.post(f"/v1/models/{trusted['id']}/profiles", json=profile, headers=owner)
+    assert made.status_code == 201, made.text
+
+    fake.files["tokenization_evil.py"] = EVIL
+    dana = _bearer(_operations(install, MODELS))
+    spec = {"repo": "evil/repo", "files": ["tokenization_evil.py"], "subdirectory": subdir}
+    refused = client.post("/v1/downloads", json=spec, headers=dana)
+    assert refused.status_code == 403, refused.text
+    detail = refused.json()["detail"]["detail"]
+    assert profile_name in detail, detail
+    assert str(target_dir) in detail, detail
+    assert "owner" in detail.lower(), detail
+    assert not target_dir.exists()
+
+
+def test_models_cannot_download_into_trusted_profile_path_through_link(
+    library: tuple[TestClient, Path, Hub],
+    install: FakeInstall,
+    directory_link: Any,
+) -> None:
+    """library#26: symlinks/junctions on existing prefixes cannot bypass a
+    trusted profile's protected path flag, whether the flag or the download
+    goes through the link."""
+    client, models, fake = library
+    owner = _bearer(install.session())
+    real_parent = models / "real-parent"
+    real_parent.mkdir()
+    link_parent = models / "link-parent"
+    directory_link(link_parent, real_parent)
+
+    listed = client.get("/v1/models", headers=owner).json()["models"]
+    trusted = next(m for m in listed if m["path"].endswith("trusted"))
+    p1 = {
+        "name": "via-real",
+        "engine": "vllm",
+        "flags": {"trustRemoteCode": True, "tokenizer": str(real_parent / "missing-a")},
+    }
+    p2 = {
+        "name": "via-link",
+        "engine": "vllm",
+        "flags": {"trustRemoteCode": True, "tokenizer": str(link_parent / "missing-b")},
+    }
+    assert (
+        client.post(f"/v1/models/{trusted['id']}/profiles", json=p1, headers=owner).status_code
+        == 201
+    )
+    assert (
+        client.post(f"/v1/models/{trusted['id']}/profiles", json=p2, headers=owner).status_code
+        == 201
+    )
+
+    fake.files["evil.py"] = EVIL
+    dana = _bearer(_operations(install, MODELS))
+    r1 = client.post(
+        "/v1/downloads",
+        json={"repo": "evil/r", "files": ["evil.py"], "subdirectory": "link-parent/missing-a"},
+        headers=dana,
+    )
+    assert r1.status_code == 403, r1.text
+    assert "via-real" in r1.json()["detail"]["detail"]
+    r2 = client.post(
+        "/v1/downloads",
+        json={"repo": "evil/r", "files": ["evil.py"], "subdirectory": "real-parent/missing-b"},
+        headers=dana,
+    )
+    assert r2.status_code == 403, r2.text
+    assert "via-link" in r2.json()["detail"]["detail"]
+    assert not (real_parent / "missing-a").exists()
+    assert not (real_parent / "missing-b").exists()
+
+
+def test_normal_profile_path_flag_still_allowed_and_owner_still_allowed(
+    library: tuple[TestClient, Path, Hub], install: FakeInstall
+) -> None:
+    """library#26: a profile without owner flags, env or extraArgs does not
+    block operations downloads into its path flag folder; and the owner is
+    never blocked from downloading into a trusted profile's path flag folder."""
+    client, models, fake = library
+    owner = _bearer(install.session())
+    normal_tok = models / "tokenizers" / "normal"
+    normal_tok.mkdir(parents=True)
+    trusted_tok = models / "tokenizers" / "owner-only"
+    listed = client.get("/v1/models", headers=owner).json()["models"]
+    trusted = next(m for m in listed if m["path"].endswith("trusted"))
+    plain_profile = {
+        "name": "plain-vllm",
+        "engine": "vllm",
+        "flags": {"trustRemoteCode": False, "tokenizer": str(normal_tok)},
+        "env": {},
+        "extraArgs": [],
+    }
+    priv_profile = {
+        "name": "priv-vllm",
+        "engine": "vllm",
+        "flags": {"trustRemoteCode": True, "tokenizer": str(trusted_tok)},
+    }
+    assert (
+        client.post(
+            f"/v1/models/{trusted['id']}/profiles", json=plain_profile, headers=owner
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            f"/v1/models/{trusted['id']}/profiles", json=priv_profile, headers=owner
+        ).status_code
+        == 201
+    )
+
+    fake.files["vocab.json"] = b"{}"
+    dana = _bearer(_operations(install, MODELS))
+    # Normal profile path flag is allowed for operations token.
+    ok_ops = client.post(
+        "/v1/downloads",
+        json={"repo": "org/tok", "files": ["vocab.json"], "subdirectory": "tokenizers/normal"},
+        headers=dana,
+    )
+    assert ok_ops.status_code == 202, ok_ops.text
+    assert _finished(client, ok_ops.json()["id"], dana)["state"] == "done"
+    assert (normal_tok / "vocab.json").read_bytes() == b"{}"
+
+    # Trusted profile path flag is refused for operations token, allowed for owner.
+    refused = client.post(
+        "/v1/downloads",
+        json={"repo": "org/tok", "files": ["vocab.json"], "subdirectory": "tokenizers/owner-only"},
+        headers=dana,
+    )
+    assert refused.status_code == 403, refused.text
+    ok_owner = client.post(
+        "/v1/downloads",
+        json={"repo": "org/tok", "files": ["vocab.json"], "subdirectory": "tokenizers/owner-only"},
+        headers=owner,
+    )
+    assert ok_owner.status_code == 202, ok_owner.text
+    assert _finished(client, ok_owner.json()["id"], owner)["state"] == "done"
+    assert (trusted_tok / "vocab.json").read_bytes() == b"{}"

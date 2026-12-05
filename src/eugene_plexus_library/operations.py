@@ -21,7 +21,8 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import Annotated, Any
 
 import httpx
@@ -335,6 +336,44 @@ def flag_class(engine: Any, key: str) -> str | None:
 
 def _is_on(value: Any) -> bool:
     return value not in (None, False, "")
+
+
+def has_owner_privileges(profile: Any) -> bool:
+    """True when `profile` carries an owner flag, non-empty `env`, or
+    non-empty `extraArgs` (library#26)."""
+    for field in OWNER_PROFILE_FIELDS:
+        if getattr(profile, field, None):
+            return True
+    engine = _engine(getattr(profile, "engine", None))
+    flags = getattr(profile, "flags", None) or {}
+    return any((engine, key) in OWNER_FLAGS and _is_on(value) for key, value in flags.items())
+
+
+def protected_profile_paths(profiles: Iterable[Any]) -> list[tuple[Path, str]]:
+    """`(path, profile_name)` for every path flag on a saved profile that
+    carries an owner flag, non-empty `env`, or non-empty `extraArgs`
+    (library#26). Included whether or not the path exists on disk."""
+    from .paths import has_control
+
+    found: list[tuple[Path, str]] = []
+    for profile in profiles:
+        if not has_owner_privileges(profile):
+            continue
+        engine = _engine(getattr(profile, "engine", None))
+        flags = getattr(profile, "flags", None) or {}
+        name = str(getattr(profile, "name", "") or getattr(profile, "id", "unnamed"))
+        for key, value in flags.items():
+            if (engine, key) not in PATH_FLAGS or value in (None, ""):
+                continue
+            items = value if isinstance(value, list) else [value]
+            for item in items:
+                if not isinstance(item, str) or not item.strip() or has_control(item):
+                    continue
+                expanded = os.path.expanduser(item)
+                if not _full_path(expanded):
+                    continue
+                found.append((Path(expanded), name))
+    return found
 
 
 def _dash_value(value: Any) -> str | None:

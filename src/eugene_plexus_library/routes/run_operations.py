@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from .. import prepared, prepared_uploads, tokens
 from .._generated.models import DownloadSpec, LibraryModel, ModelProfileSpec
 from ..dependencies import require_authorized, require_operator
-from ..paths import is_within, normalize, real_within
+from ..paths import in_ollama_store, is_within, normalize, ollama_store_refusal
 from ..run_operations import (
     TERMINAL,
     Checkpoint,
@@ -276,6 +276,13 @@ def _adopt(
             f"The prepared entry {entry} is not inside a Library folder "
             f"({', '.join(str(r) for r in roots) or 'none configured'}).",
         )
+    folder = FilePath(entry).parent
+    for path in (folder, FilePath(entry)):
+        matched = in_ollama_store(path, stores)
+        if matched is not None:
+            raise HTTPException(
+                409, ollama_store_refusal(path, matched, suffix="Nothing was written.")
+            )
     if not prepared.inside(entry, root):
         # Through a linked folder that points out (library#20).
         raise HTTPException(
@@ -283,17 +290,13 @@ def _adopt(
             f"The prepared entry {entry} is not inside the Library folder {root} once its "
             "links are followed. Nothing was written.",
         )
-    folder = FilePath(entry).parent
-    if any(is_within(folder, store) or real_within(folder, store) for store in stores or []):
-        raise HTTPException(
-            409,
-            f"{folder} is in an Ollama model store, which the Library never writes to. "
-            "Nothing was written.",
-        )
     target = folder / f"{body.name}{prepared.SUFFIX}"
     for path in (target, target.with_name(target.name + ".partial")):
-        if any(is_within(path, store) or real_within(path, store) for store in stores or []):
-            raise HTTPException(409, f"{path} is a link into an Ollama store. Nothing was written.")
+        matched = in_ollama_store(path, stores)
+        if matched is not None:
+            raise HTTPException(
+                409, ollama_store_refusal(path, matched, suffix="Nothing was written.")
+            )
     written = prepared.written_entry(entry, folder)
     if not os.path.isfile(prepared.entry_path(target, written)):
         raise HTTPException(400, f"The prepared entry {entry} is not there. Nothing was written.")

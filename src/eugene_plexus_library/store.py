@@ -173,6 +173,10 @@ class StateStore:
         self._models: dict[str, LibraryModel] = {}
         self._unchecked_ggufs: set[str] = set()
         self._kept: dict[str, OllamaKept] = {}
+        #: library#16: first served name given to each Ollama blob path,
+        #: persisted across rescans, temporary hides and restarts while that
+        #: tag still exists.
+        self._ollama_names: dict[str, str] = {}
         self._profiles: dict[str, list[ModelProfile]] = {}
         self._downloads: dict[str, Download] = {}
         #: library#25: the downloads a person with the Models power started.
@@ -253,6 +257,15 @@ class StateStore:
                     self._kept[normalize(path)] = OllamaKept.model_validate(value)
                 except (ValueError, TypeError) as exc:
                     log.warning("Cannot read Keep provenance for %s: %s", path, exc)
+            self._ollama_names = {}
+            raw_names = raw.get("ollamaServedNames")
+            if isinstance(raw_names, dict):
+                for path, name in raw_names.items():
+                    if isinstance(path, str) and isinstance(name, str) and name:
+                        self._ollama_names[normalize(path)] = name
+            for model in self._models.values():
+                if model.ollama is not None and model.name:
+                    self._ollama_names.setdefault(normalize(model.path), model.name)
             try:
                 profiles: dict[str, list[dict[str, Any]]] = {}
                 if self._profiles_path.exists():
@@ -344,6 +357,7 @@ class StateStore:
             previous = copy.deepcopy(self._profiles)
             previous_models = dict(self._models)
             previous_kept = dict(self._kept)
+            previous_ollama_names = dict(self._ollama_names)
             try:
                 yield
                 self._write_locked()
@@ -352,6 +366,7 @@ class StateStore:
                 self._profiles = previous
                 self._models = previous_models
                 self._kept = previous_kept
+                self._ollama_names = previous_ollama_names
                 self._reindex_locked()
                 raise
 
@@ -360,6 +375,7 @@ class StateStore:
         payload = {
             "version": STATE_VERSION,
             "keptFrom": {p: v.model_dump(mode="json") for p, v in self._kept.items()},
+            "ollamaServedNames": dict(self._ollama_names),
             "lastScanAt": self._last_scan_at.isoformat() if self._last_scan_at else None,
             "models": [m.model_dump(mode="json", exclude_none=True) for m in self._models.values()],
             "downloads": [
@@ -479,18 +495,25 @@ class StateStore:
 
             for model in found:
                 existing = previous.get(model.id)
-                kept = self._kept.get(normalize(model.path))
+                key = normalize(model.path)
+                kept = self._kept.get(key)
                 if kept is not None:
                     model = model.model_copy(update={"keptFrom": kept, "name": kept.servedName})
-                elif existing is not None and model.ollama is not None:
-                    if existing.name in model.ollama.tags:
-                        model = model.model_copy(update={"name": existing.name})
-                    elif existing.name != model.name:
+                elif model.ollama is not None:
+                    remembered = (
+                        existing.name
+                        if existing is not None and existing.ollama is not None
+                        else self._ollama_names.get(key)
+                    )
+                    if remembered is not None and remembered in model.ollama.tags:
+                        model = model.model_copy(update={"name": remembered})
+                    elif remembered is not None and remembered != model.name:
                         log.info(
                             "%s is gone from Ollama. This model is now served as %s.",
-                            existing.name,
+                            remembered,
                             model.name,
                         )
+                    self._ollama_names[key] = model.name
                 if existing is None:
                     added += 1
                     next_models[model.id] = model.model_copy(
@@ -574,6 +597,7 @@ class StateStore:
             removed = self._models.pop(model_id, None)
             if removed is not None:
                 self._kept.pop(normalize(removed.path), None)
+                self._ollama_names.pop(normalize(removed.path), None)
             self._profiles.pop(model_id, None)
             self._reindex_locked()
             return True
@@ -721,6 +745,11 @@ class StateStore:
             return self._last_scan_at
 
     # -- profiles ----------------------------------------------------------
+
+    def all_profiles(self) -> list[ModelProfile]:
+        """Every saved profile across all models (present or missing)."""
+        with self._lock:
+            return [profile for records in self._profiles.values() for profile in records]
 
     def list_profiles(self, model_id: str) -> list[ModelProfile]:
         with self._lock:

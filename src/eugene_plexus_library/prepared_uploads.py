@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import prepared
-from .paths import is_within, real_within
+from .paths import in_ollama_store, ollama_store_refusal
 
 #: Bytes of a file still arriving, beside it. Not a name any engine opens.
 PARTIAL_SUFFIX = ".eugene-upload"
@@ -128,13 +128,10 @@ def _own_folder(found: Target) -> None:
     """The engine's own folder, made and marked if there is none (B44); a
     folder of that name the person made is left alone."""
     own = found.own
-    for path in (own, found.path, found.partial):
-        if any(is_within(path, store) or real_within(path, store) for store in found.protected):
-            raise UploadRefused(
-                409,
-                f"{path} is a link into an Ollama store. The Library never writes there. "
-                "Choose another folder.",
-            )
+    for path in (own.parent, own, found.path, found.partial):
+        store = in_ollama_store(path, found.protected)
+        if store is not None:
+            raise UploadRefused(409, ollama_store_refusal(path, store))
     if _linked(own):
         raise UploadRefused(
             409, f"{own} is a link, not an engine's own folder: nothing was written in it."

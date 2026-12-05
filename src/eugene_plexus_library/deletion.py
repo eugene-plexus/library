@@ -44,7 +44,16 @@ from ._generated.models import (
     ModelStatus,
     PreparedDependent,
 )
-from .paths import has_control, is_within, link_on_the_way, real_within, same_path, shown
+from .paths import (
+    has_control,
+    in_ollama_store,
+    is_within,
+    link_on_the_way,
+    ollama_store_refusal,
+    real_within,
+    same_path,
+    shown,
+)
 
 #: Downloads still writing files.
 WRITING = {
@@ -357,10 +366,10 @@ def remove(
     the whole call is refused before anything moves. This holds whatever list
     a caller builds."""
     for path in paths:
-        if any(is_within(path, store) or real_within(path, store) for store in protected):
+        store = in_ollama_store(path, protected)
+        if store is not None:
             raise DeleteRefused(
-                f"{path} is in an Ollama model store. It is Ollama's file and the Library "
-                "does not delete it. Nothing was deleted.",
+                ollama_store_refusal(path, store, action="deletes", suffix="Nothing was deleted."),
                 title="Ollama manages this model",
             )
         if held_by(path, roots) is None:

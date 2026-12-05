@@ -39,7 +39,7 @@ from ..dependencies import require_operator
 from ..formats import gguf
 from ..model_pages import ModelPages
 from ..operations import MODELS, operation
-from ..paths import is_within, real_within, same_path
+from ..paths import in_ollama_store, is_within, ollama_store_refusal, real_within, same_path
 from ..scan_manager import ScanManager
 from ..store import RelocateRefused, StateStore
 
@@ -166,13 +166,16 @@ async def _fit_question(request: Request, asked: FitQuestion) -> engine_fit.Ques
 
 
 def _read_only_folder(path: str, stores: list[Path]) -> HTTPException | None:
-    """The refusal for a path in an Ollama store: the Library never writes there."""
-    if any(is_within(path, store) or real_within(path, store) for store in stores):
+    """The refusal for a path in or linked into an Ollama store: the Library
+    never writes there."""
+    store = in_ollama_store(path, stores)
+    if store is not None:
         return _problem(
             status.HTTP_409_CONFLICT,
             "Ollama manages this folder",
-            f"{path} is in an Ollama model store. The Library reads it and never writes there, "
-            "so no provenance file goes into it.",
+            ollama_store_refusal(
+                path, store, suffix="No provenance file was written. Choose another folder."
+            ),
         )
     return None
 
@@ -216,9 +219,18 @@ def _write_provenance(
                 )
             root = match
         folder = (root / body.subdirectory).expanduser() if body.subdirectory else root
-        # As written and once links resolve (library#20): the folders and the
-        # file are made below it.
-        if not is_within(folder, root) or not real_within(folder, root):
+        # Lexical containment first; then Ollama store protection (including
+        # symlinks pointing into a known Ollama store); then general symlink
+        # containment (library#16, library#20).
+        if not is_within(folder, root):
+            raise _problem(
+                status.HTTP_400_BAD_REQUEST,
+                "Outside the Library folder",
+                f"{body.subdirectory!r} resolves outside {root}. Nothing was written.",
+            )
+        if refused := _read_only_folder(str(folder), stores):
+            raise refused
+        if not real_within(folder, root):
             raise _problem(
                 status.HTTP_400_BAD_REQUEST,
                 "Outside the Library folder",
@@ -311,6 +323,9 @@ async def add_prepared_model(request: Request, body: PreparedModelRequest) -> Li
     """
     config: ConfigStore = request.app.state.config_store
     store: StateStore = request.app.state.state_store
+    ollama_roots = config.ollama_roots()
+    if body.root is not None and (refused := _read_only_folder(body.root, ollama_roots)):
+        raise refused
     roots = config.writable_roots()
     if not roots:
         raise _problem(
@@ -319,7 +334,7 @@ async def add_prepared_model(request: Request, body: PreparedModelRequest) -> Li
             "No Library folders are configured, so there is nowhere to keep the provenance "
             "file. Add one under Library → Folders.",
         )
-    target, root = await asyncio.to_thread(_write_provenance, body, roots, config.ollama_roots())
+    target, root = await asyncio.to_thread(_write_provenance, body, roots, ollama_roots)
     scans: ScanManager | None = getattr(request.app.state, "scan_manager", None)
     if scans is not None:
         await scans.wait()

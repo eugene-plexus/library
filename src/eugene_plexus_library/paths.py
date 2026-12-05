@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+from collections.abc import Sequence
 from pathlib import Path, PurePath
 
 ID_LENGTH = 16
@@ -107,6 +108,32 @@ def real_within(child: str | os.PathLike[str], parent: str | os.PathLike[str]) -
     of a destination that has not been created yet.
     """
     return is_within(os.path.realpath(child), os.path.realpath(parent))
+
+
+def in_ollama_store(path: str | os.PathLike[str], stores: Sequence[Path] | None) -> Path | None:
+    """The Ollama store `path` is, or resolves into, if any (CX9 / library#16)."""
+    return next(
+        (store for store in stores or () if is_within(path, store) or real_within(path, store)),
+        None,
+    )
+
+
+def ollama_store_refusal(
+    path: str | os.PathLike[str],
+    store: Path,
+    *,
+    action: str = "writes",
+    suffix: str = "Choose another folder.",
+) -> str:
+    """Why a write or delete at `path` inside or linked into `store` is refused,
+    naming the path, its resolved real path when linked, and the store."""
+    if is_within(path, store):
+        where = f"{path} is in the Ollama model store {store}."
+    else:
+        real = os.path.realpath(path)
+        where = f"{path} is a link into the Ollama model store {store} (resolves to {real})."
+    tail = f" {suffix}" if suffix else ""
+    return f"{where} Ollama manages the files there, and the Library never {action} there.{tail}"
 
 
 def has_control(text: str) -> bool:

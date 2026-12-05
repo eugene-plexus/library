@@ -73,7 +73,7 @@ from ._generated.models import (
 from ._generated.models import Status1 as ScanRootStatus
 from .formats import gguf, kev, safetensors
 from .formats import ollama as ollama_store
-from .paths import display_name, model_id, normalize
+from .paths import display_name, in_ollama_store, model_id, normalize
 
 log = logging.getLogger(__name__)
 
@@ -342,6 +342,7 @@ class Scanner:
         self.counters = counters or ScanCounters()
         self._follow_symlinks = follow_symlinks
         self._stores: set[str] = set()
+        self._store_paths: list[Path] = []
 
     # -- entry point ----------------------------------------------------
 
@@ -350,6 +351,7 @@ class Scanner:
         through their manifests rather than walked (CX9)."""
         result = ScanResult()
         seen: set[str] = set()
+        self._store_paths = list(ollama_roots)
         stores = {normalize(r) for r in ollama_roots}
         self._stores = stores
         for root in roots:
@@ -483,9 +485,12 @@ class Scanner:
                 name = entry.name
                 if name in SKIP_DIR_NAMES:
                     continue
-                if normalize(entry.path) in self._stores:
-                    # An Ollama store inside this folder is read through its manifests
-                    # as its own folder (CX9), never walked as files.
+                if (
+                    normalize(entry.path) in self._stores
+                    or in_ollama_store(entry.path, self._store_paths) is not None
+                ):
+                    # An Ollama store inside this folder (or linked from it) is read
+                    # through its manifests as its own folder (CX9), never walked as files.
                     result.skipped.append(
                         SkippedPath(
                             path=entry.path,
@@ -652,8 +657,13 @@ class Scanner:
             files.append(projector_file)
             if built.sizeBytes is not None:
                 total = built.sizeBytes + (projector_file.sizeBytes or 0)
+        served_name = (
+            cached.name
+            if cached is not None and cached.ollama is not None and cached.name in entry.tags
+            else entry.tags[0]
+        )
         update: dict[str, object] = {
-            "name": entry.tags[0],
+            "name": served_name,
             "displayName": None,
             "files": files,
             "fileCount": len(files),

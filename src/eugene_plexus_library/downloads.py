@@ -52,14 +52,14 @@ import shutil
 import socket
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 import httpx
 
+from . import operations, prepared
 from . import paths as path_utils
-from . import prepared
 from ._generated.models import (
     Download,
     DownloadFile,
@@ -67,6 +67,7 @@ from ._generated.models import (
     DownloadState,
     LibraryModel,
     ModelFileRole,
+    ModelProfile,
     ModelStatus,
 )
 from .catalogue_sources import HubClients
@@ -201,21 +202,27 @@ def refuse_trailing(path: Path, root: Path, *, restricted: bool) -> None:
 
 
 def refuse_for_operations(
-    entries: list[DownloadFile], models: list[LibraryModel], root: Path
+    entries: list[DownloadFile],
+    models: list[LibraryModel],
+    root: Path,
+    profiles: Iterable[ModelProfile] = (),
 ) -> None:
-    """library#25: a download started with an operations token never replaces
-    a file that is already there, never writes at or inside the path of a
-    model the Library lists that is not a file there now (a folder model, or
-    a model listed missing or unreadable, which a scan would bring back with
-    the owner's profiles), nor inside an engine's own prepared files, and
-    never writes a file the Library would list as a prepared model (a
-    provenance file names what the owner later runs) or the marker that hides
-    a folder's models. Raises `OwnerOnly` naming the first."""
+    """library#25 and library#26: a download started with an operations token
+    never replaces a file that is already there, never writes at or inside the
+    path of a model the Library lists that is not a file there now (a folder
+    model, or a model listed missing or unreadable, which a scan would bring
+    back with the owner's profiles), never writes at or inside any path named
+    by a path flag on a saved profile with owner privileges (`trustRemoteCode`,
+    non-empty `env`, or non-empty `extraArgs`), nor inside an engine's own
+    prepared files, and never writes a file the Library would list as a
+    prepared model (a provenance file names what the owner later runs) or the
+    marker that hides a folder's models. Raises `OwnerOnly` naming the first."""
     folders = [
         (Path(model.path), model.displayName or model.name, model.status is not ModelStatus.present)
         for model in models
         if model.path and not os.path.isfile(model.path)
     ]
+    protected_paths = operations.protected_profile_paths(profiles)
     for entry in entries:
         destination = Path(entry.destinationPath)
         refuse_trailing(destination, root, restricted=True)
@@ -238,6 +245,15 @@ def refuse_for_operations(
                     f"Only the owner can download into {folder}: it is the place of the "
                     f"model {model_name} in the Library. Nothing was written. Choose another "
                     f"folder, or ask the owner.{forget}"
+                )
+        for protected, profile_name in protected_paths:
+            if path_utils.is_within(destination, protected) or path_utils.real_within(
+                destination, protected
+            ):
+                raise OwnerOnly(
+                    f"Only the owner can download into {protected}: the profile "
+                    f"{profile_name!r} uses it. Nothing was written. Choose another "
+                    "folder, or ask the owner."
                 )
         for parent in destination.parents:
             if not path_utils.is_within(parent, root):
@@ -275,21 +291,12 @@ def _role_for(path: str, *, index: int) -> ModelFileRole:
 
 def _in_store(path: Path, stores: list[Path] | None) -> Path | None:
     """The Ollama store `path` is, or is inside, if any (CX9)."""
-    return next(
-        (
-            s
-            for s in stores or []
-            if path_utils.is_within(path, s) or path_utils.real_within(path, s)
-        ),
-        None,
-    )
+    return path_utils.in_ollama_store(path, stores)
 
 
 def _refuse_store(path: Path, store: Path) -> DownloadError:
-    relation = "in" if path_utils.is_within(path, store) else "a link into"
     return DownloadError(
-        f"{path} is {relation} the Ollama model store {store}. Ollama manages the files "
-        "there, and the Library never writes there. Choose another folder.",
+        path_utils.ollama_store_refusal(path, store),
         status=409,
         code="ReadOnlyFolder",
     )
@@ -1094,7 +1101,12 @@ class DownloadManager:
             )
 
         if restricted:
-            refuse_for_operations(entries, self._store.list_models(), root)
+            refuse_for_operations(
+                entries,
+                self._store.list_models(),
+                root,
+                profiles=self._store.all_profiles(),
+            )
         for entry in entries:
             refuse_trailing(Path(entry.destinationPath), root, restricted=False)
         total = sum(e.sizeBytes or 0 for e in entries)

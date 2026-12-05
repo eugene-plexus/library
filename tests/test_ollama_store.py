@@ -928,3 +928,167 @@ def test_new_tag_keeps_served_name(kept_setup):
     client.post("/v1/scan")
     wait_for_scan(client)
     assert client.get(f"/v1/models/{model['id']}").json()["name"] == "llama3:latest"
+
+
+def test_cached_scan_keeps_served_name_when_earlier_tag_is_added(store: Path) -> None:
+    """library#16 Part A: Scanner itself preserves the cached served name when
+    a new tag that sorts earlier alphabetically is added."""
+    first = scan(store)
+    cached = {m.path: m for m in first.models}
+    from eugene_plexus_library.scanner import CacheKey
+
+    def lookup(key: CacheKey) -> Any:
+        return cached.get(key[0]) or next(
+            (m for p, m in cached.items() if p.casefold() == key[0].casefold()), None
+        )
+
+    named(
+        store, "manifests-v2", "a-first:latest", manifest(layer(MODEL, "qwen3")), host="ollama.com"
+    )
+    again = Scanner(cache_lookup=lookup).scan([store], ollama_roots=[store])
+    qwen = by_name(again)["qwen3:8b"]
+    assert qwen.ollama.tags == ["a-first:latest", "qwen3:8b", "qwen3:latest"]
+
+
+def test_served_name_survives_full_rescan_toggle_and_restart(
+    settings: Settings, models_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """library#16 Part A: an Ollama model keeps its first served name across
+    full rescans, temporary hide/show toggles and restarts, until its original
+    tag is removed."""
+    store = tmp_path / "store"
+    source = write_gguf(store / "blobs" / "temporary", qwen_like_kv())
+    blob_digest = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+    source = source.rename(source.with_name(blob_digest.replace(":", "-")))
+    original_manifest = named(
+        store,
+        "manifests",
+        "llama3:latest",
+        manifest({"mediaType": MODEL, "digest": blob_digest}),
+    )
+    monkeypatch.setenv("OLLAMA_MODELS", str(store))
+    settings.config_file.write_text(json.dumps({"modelRoots": [str(models_dir)]}), encoding="utf-8")
+
+    with TestClient(create_app(settings=settings)) as client:
+        wait_for_scan(client)
+        model = next(m for m in client.get("/v1/models").json()["models"] if m.get("ollama"))
+        assert model["name"] == "llama3:latest"
+
+        # Add a tag that sorts earlier alphabetically.
+        named(
+            store,
+            "manifests",
+            "a-first:latest",
+            manifest({"mediaType": MODEL, "digest": blob_digest}),
+        )
+        client.post("/v1/scan", json={"full": True})
+        wait_for_scan(client)
+        assert client.get(f"/v1/models/{model['id']}").json()["name"] == "llama3:latest"
+
+        # Temporarily turning findOllama off and back on still remembers the served name.
+        assert client.patch("/v1/config", json={"findOllama": False}).status_code == 200
+        client.post("/v1/scan")
+        wait_for_scan(client)
+        assert client.patch("/v1/config", json={"findOllama": True}).status_code == 200
+        client.post("/v1/scan")
+        wait_for_scan(client)
+        assert client.get(f"/v1/models/{model['id']}").json()["name"] == "llama3:latest"
+
+    # Restart reloads state.json and keeps the served name.
+    with TestClient(create_app(settings=settings)) as client:
+        wait_for_scan(client)
+        assert client.get(f"/v1/models/{model['id']}").json()["name"] == "llama3:latest"
+
+        # Removing the original tag falls back to the first remaining tag.
+        original_manifest.unlink()
+        client.post("/v1/scan")
+        wait_for_scan(client)
+        assert client.get(f"/v1/models/{model['id']}").json()["name"] == "a-first:latest"
+
+
+def test_symlinked_ollama_writes_refused_with_real_path_and_reason(
+    kept_setup: Any, directory_link: Any
+) -> None:
+    """library#16 Part B: downloads, Keep, prepared adoption and prepared
+    uploads resolve symlinks/junctions and refuse any write whose real path is
+    inside a known Ollama store, naming the link, real path and store."""
+    import os
+
+    from eugene_plexus_library import prepared_uploads
+
+    client, model, _, root, store, _ = kept_setup
+    link = root / "shared"
+    directory_link(link, store)
+    real_store = os.path.realpath(store)
+
+    # 1. Download through symlinked subdirectory (including nested subpath) into Ollama store.
+    dl = client.post(
+        "/v1/downloads",
+        json={
+            "repo": "a/b",
+            "files": ["m.gguf"],
+            "root": str(root),
+            "subdirectory": "shared/sub",
+        },
+    )
+    assert dl.status_code == 409, dl.text
+    dl_detail = dl.json()["detail"]["detail"]
+    assert str(link / "sub") in dl_detail, dl_detail
+    assert os.path.realpath(store / "sub") in dl_detail, dl_detail
+    assert "resolves to" in dl_detail, dl_detail
+    assert str(store) in dl_detail, dl_detail
+    assert "Ollama" in dl_detail, dl_detail
+    assert not (store / "sub").exists()
+
+    # 2. Prepared model adoption (`POST /v1/models/prepared`) through symlinked subdirectory.
+    (store / "strata.json").write_text("{}", encoding="utf-8")
+    prep = client.post(
+        "/v1/models/prepared",
+        json={
+            "name": "via-link",
+            "root": str(root),
+            "subdirectory": "shared",
+            "provenance": {"engine": "strata", "entry": "strata.json"},
+        },
+    )
+    assert prep.status_code == 409, prep.text
+    prep_detail = prep.json()["detail"]["detail"]
+    assert str(link) in prep_detail, prep_detail
+    assert f"resolves to {real_store}" in prep_detail, prep_detail
+    assert "Ollama" in prep_detail, prep_detail
+    assert not (store / "via-link.eugene-prepared.json").exists()
+
+    # 3. Run-operation `_adopt` through symlinked folder into Ollama store.
+    (store / "Strata-data").mkdir(exist_ok=True)
+    (store / "Strata-data" / "strata.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(HTTPException) as adopt_exc:
+        run_routes._adopt([root], _prepared_body(link / "Strata-data" / "strata.json"), [store])
+    assert adopt_exc.value.status_code == 409, adopt_exc.value.detail
+    adopt_detail = str(adopt_exc.value.detail)
+    assert str(link / "Strata-data") in adopt_detail, adopt_detail
+    assert os.path.realpath(store / "Strata-data") in adopt_detail, adopt_detail
+    assert "resolves to" in adopt_detail, adopt_detail
+    assert "Ollama" in adopt_detail, adopt_detail
+
+    # 4. Prepared upload through symlinked engine folder into Ollama store.
+    engine_link = root / "Strata-data"
+    directory_link(engine_link, store)
+    found = prepared_uploads.target(root, "Strata-data/x.bin", (store,))
+    with pytest.raises(prepared_uploads.UploadRefused) as upload_exc:
+        prepared_uploads.write(found, 0, b"data")
+    assert upload_exc.value.status == 409
+    assert str(engine_link) in upload_exc.value.detail, upload_exc.value.detail
+    assert f"resolves to {real_store}" in upload_exc.value.detail, upload_exc.value.detail
+    assert "Ollama" in upload_exc.value.detail, upload_exc.value.detail
+    assert not (store / "x.bin.eugene-upload").exists()
+
+    # 5. Keep into a symlinked `ollama` directory pointing into Ollama store.
+    keep_link = root / "ollama"
+    directory_link(keep_link, store)
+    kept = client.post(f"/v1/models/{model['id']}/keep", json={"folder": str(root)})
+    assert kept.status_code == 409, kept.text
+    keep_detail = kept.json()["detail"]["detail"]
+    assert str(keep_link) in keep_detail, keep_detail
+    assert "resolves to" in keep_detail and real_store in keep_detail, keep_detail
+    assert "Ollama" in keep_detail, keep_detail
+    assert not list(store.rglob("*.partial.keep"))
