@@ -49,6 +49,7 @@ from .paths import (
     in_ollama_store,
     is_within,
     link_on_the_way,
+    normalize,
     ollama_store_refusal,
     real_within,
     same_path,
@@ -431,11 +432,15 @@ def remove(
 
 
 def _prune(folder: Path, roots: Sequence[Path]) -> None:
-    root = next((r for r in roots if is_within(str(folder), r)), None)
-    if root is None:
+    matching = [r for r in roots if is_within(str(folder), r)]
+    if not matching:
         return
+    # Stop at the nearest configured Library folder holding `folder`, and
+    # never remove any configured Library folder itself (library#24).
+    root = max(matching, key=lambda r: len(Path(normalize(r)).parts))
+    root_norms = {normalize(r) for r in roots}
     current = folder
-    while _key(str(current)) != _key(str(root)) and is_within(str(current), root):
+    while normalize(current) not in root_norms and is_within(str(current), root):
         try:
             current.rmdir()  # only when empty
         except OSError:

@@ -268,3 +268,28 @@ def test_a_gguf_and_everything_prepared_from_it_go_together(
         f"/v1/models/{gguf['id']}/delete", json={"token": plan["token"], "alsoDelete": ["x"]}
     )
     assert unknown.status_code == 404
+
+
+@pytest.mark.parametrize("outer_first", [True, False])
+def test_prune_never_removes_a_nested_configured_library_folder(
+    tmp_path: Path, outer_first: bool
+) -> None:
+    """library#24: when one Library folder sits inside another, deleting the
+    last model in the inner folder prunes empty subfolders inside it and stops
+    at the inner Library folder regardless of root order."""
+    outer = tmp_path / "models"
+    inner = outer / "inner"
+    roots = [outer, inner] if outer_first else [inner, outer]
+
+    nested_file = _write(inner / "sub" / "last.gguf", b"gguf")
+    deleted = deletion.remove([str(nested_file)], roots)
+    assert deleted == [str(nested_file)]
+    assert not (inner / "sub").exists()
+    assert inner.is_dir()
+    assert outer.is_dir()
+
+    direct_file = _write(inner / "direct.gguf", b"gguf")
+    deleted_direct = deletion.remove([str(direct_file)], roots)
+    assert deleted_direct == [str(direct_file)]
+    assert inner.is_dir()
+    assert outer.is_dir()
