@@ -51,6 +51,7 @@ class Sizing:
     weights_bytes: int | None
     shape: fit_mod.ModelShape = field(default_factory=fit_mod.ModelShape)
     expert_bytes: int | None = None
+    lazy_bytes: int | None = None
     #: The file an engine's table names: a GGUF's first shard, or the file a
     #: prepared model was made from. Without its folder.
     file: str | None = None
@@ -81,6 +82,7 @@ def sizing_of_model(model: LibraryModel) -> Sizing:
         weights_bytes=model_fit.weights_of(model) if model.sizeBytes else None,
         shape=model_fit.shape_of(model),
         expert_bytes=model_fit.expert_bytes_of(model),
+        lazy_bytes=model_fit.lazy_bytes_of(model),
         file=_name(model.path),
     )
 
@@ -287,9 +289,13 @@ def engine_fit(sizing: Sizing, engine: EligibilityEngine, question: Question) ->
             context_length=context,
             shape=sizing.shape,
             expert_bytes=sizing.expert_bytes,
+            lazy_bytes=sizing.lazy_bytes,
         )
         longest = fit_mod.max_context_that_fits(
-            weights_bytes=sizing.weights_bytes, budget=question.budget, shape=sizing.shape
+            weights_bytes=sizing.weights_bytes,
+            budget=question.budget,
+            shape=sizing.shape,
+            lazy_bytes=sizing.lazy_bytes,
         )
         reason = _spill_words(result, longest)
         share = None

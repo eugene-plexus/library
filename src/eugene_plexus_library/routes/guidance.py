@@ -228,6 +228,7 @@ async def get_model_fit(
     projector_bytes = model_fit.projector_bytes(model)
     weights_bytes = model_fit.weights_of(model)
     expert_bytes = model_fit.expert_bytes_of(model)
+    lazy_bytes = model_fit.lazy_bytes_of(model)
 
     if kind is FitModelKind.reserved_share:
         assert gpuMemoryUtilization is not None
@@ -260,6 +261,7 @@ async def get_model_fit(
         shape=shape,
         kv_cache_type=kvCacheType,
         expert_bytes=expert_bytes,
+        lazy_bytes=lazy_bytes,
     )
     if projector_bytes:
         result.notes = [
@@ -282,6 +284,7 @@ async def get_model_fit(
             budget=budget,
             shape=shape,
             kv_cache_type=kvCacheType,
+            lazy_bytes=lazy_bytes,
         ),
         modelContextLength=model.contextLength,
         maxContextExpertsInRam=fit_mod.max_context_experts_in_ram(
@@ -290,6 +293,7 @@ async def get_model_fit(
             budget=budget,
             shape=shape,
             kv_cache_type=kvCacheType,
+            lazy_bytes=lazy_bytes,
         ),
     )
 

@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import io
 import logging
+from collections.abc import Sequence
 from pathlib import PurePosixPath
 
 from . import fit as fit_mod
@@ -68,6 +69,15 @@ log = logging.getLogger(__name__)
 INITIAL_WINDOW = 1024 * 1024
 """First probe. Covers a projector (1,743 B of KV) and most small
 models outright; a large-vocab model needs one more request."""
+
+SECONDARY_SHARD_WINDOW = 64 * 1024
+"""Initial probe for shards 2..N of a split GGUF: secondary shards omit the
+tokenizer KV block, so their header and tensor table are typically a few
+kilobytes (106 bytes on Qwen4-35B-A3B shard 2)."""
+
+MAX_PREFLIGHT_SHARDS = 16
+"""Ceiling on secondary shards read during a single preflight so a huge
+many-shard upload does not fan out dozens of ranged requests."""
 
 TYPICAL_KV_WINDOW = 12 * 1024 * 1024
 """Second probe, when the first was short.
@@ -438,7 +448,12 @@ def shape_from_gguf(meta: gguf.GgufMetadata) -> fit_mod.ModelShape:
 
 
 async def read_gguf_header(
-    client: HubClient, *, repo: str, revision: str, path: str
+    client: HubClient,
+    *,
+    repo: str,
+    revision: str,
+    path: str,
+    initial_window: int = INITIAL_WINDOW,
 ) -> tuple[gguf.GgufMetadata, int]:
     """`(metadata, bytes_read)` for a remote GGUF, over HTTP Range.
 
@@ -446,7 +461,7 @@ async def read_gguf_header(
     exception carries the offset the parser wanted, so the retry asks
     for exactly that much.
     """
-    window = INITIAL_WINDOW
+    window = initial_window
     buffer = b""
     while True:
         # Append rather than re-read from zero. Growing by re-reading
@@ -532,6 +547,7 @@ async def preflight(
     context_length: int,
     kv_cache_type: KvCacheType = KvCacheType.f16,
     candidate_size: int | None = None,
+    shard_paths: Sequence[str] | None = None,
 ) -> CataloguePreflight:
     """Read one remote file's metadata and re-score its fit from it.
 
@@ -539,6 +555,10 @@ async def preflight(
     it — a split model's shards sum to more than the file being probed,
     and scoring the probe's own size would understate it by every shard
     but the first.
+
+    `shard_paths` are the sibling shard paths of a split GGUF when the
+    caller has the repo tree. Reading their small tensor tables lets
+    preflight sum `expert_bytes` and `lazy_bytes` across every shard.
     """
     resolved = await client.head_file(repo=repo, revision=revision, path=path)
     name = PurePosixPath(path).name
@@ -550,6 +570,51 @@ async def preflight(
         metadata_quant = meta.quantization
         filename_quant = quant_label(name)
         sampling = meta.recommended_sampling
+
+        shard_count = meta.shard_count or 1
+        expert_bytes: int | None
+        lazy_bytes: int | None
+        if shard_count == 1:
+            expert_bytes = meta.expert_bytes
+            lazy_bytes = meta.lazy_bytes
+        elif (
+            shard_paths
+            and len(shard_paths) + 1 == shard_count
+            and len(shard_paths) <= MAX_PREFLIGHT_SHARDS
+        ):
+            expert_bytes = meta.expert_bytes
+            lazy_bytes = meta.lazy_bytes
+            for shard_path in shard_paths:
+                try:
+                    part, part_read = await read_gguf_header(
+                        client,
+                        repo=repo,
+                        revision=revision,
+                        path=shard_path,
+                        initial_window=SECONDARY_SHARD_WINDOW,
+                    )
+                except HubError as exc:
+                    log.info(
+                        "preflight %s: secondary shard %s unreadable (%s)", repo, shard_path, exc
+                    )
+                    expert_bytes = None
+                    lazy_bytes = None
+                    break
+                bytes_read += part_read
+                expert_bytes = (
+                    expert_bytes + part.expert_bytes
+                    if expert_bytes is not None and part.expert_bytes is not None
+                    else None
+                )
+                lazy_bytes = (
+                    lazy_bytes + part.lazy_bytes
+                    if lazy_bytes is not None and part.lazy_bytes is not None
+                    else None
+                )
+        else:
+            # One part's table is not a sharded model's: unknown then.
+            expert_bytes = None
+            lazy_bytes = None
 
         return CataloguePreflight(
             repo=repo,
@@ -596,8 +661,8 @@ async def preflight(
                 context_length=context_length,
                 shape=shape,
                 kv_cache_type=kv_cache_type,
-                # One part's table is not a sharded model's: unknown then.
-                expert_bytes=meta.expert_bytes if (meta.shard_count or 1) == 1 else None,
+                expert_bytes=expert_bytes,
+                lazy_bytes=lazy_bytes,
             ),
         )
 

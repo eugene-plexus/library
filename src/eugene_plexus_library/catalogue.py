@@ -870,6 +870,21 @@ def candidate_size(files: list[FileMetadata], path: str) -> int | None:
     return None
 
 
+def candidate_shards(files: list[FileMetadata], path: str) -> list[str]:
+    """The other shard paths belonging to the same GGUF candidate as `path`.
+
+    Used by preflight to read secondary shard tensor tables (which carry no
+    tokenizer and are a few kilobytes each) so MoE `expertBytes` and PLE
+    `lazyBytes` are summed across the whole model instead of dropped on
+    split files.
+    """
+    groups, _, _, _ = _gguf_groups(files)
+    for group in groups:
+        if any(f.path == path for f in group.files):
+            return [f.path for f in group.files if f.path != path]
+    return []
+
+
 def quant_notes(tier: str | None) -> list[str]:
     """Reference prose for one tier, for a UI that wants it inline."""
     described = quants.describe(tier)

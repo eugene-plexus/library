@@ -43,6 +43,10 @@ def expert_bytes_of(model: LibraryModel) -> int | None:
     return model.gguf.expertBytes if model.gguf is not None else None
 
 
+def lazy_bytes_of(model: LibraryModel) -> int | None:
+    return model.gguf.lazyBytes if model.gguf is not None else None
+
+
 def shape_of(model: LibraryModel) -> fit_mod.ModelShape:
     """Recover the KV-cache terms from a stored library entry.
 

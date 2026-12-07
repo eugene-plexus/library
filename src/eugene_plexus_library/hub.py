@@ -93,6 +93,11 @@ UI re-rendering a screen does not re-spend the API budget."""
 
 CACHE_MAX_ENTRIES = 256
 
+MAX_TREE_PAGES = 20
+"""Ceiling on cursor-paginated `/tree` pages followed for one repo. HF's
+recursive expanded tree returns 50 entries per page, so a multi-quant repo
+like `unsloth/Qwen4-35B-A3B-GGUF` spans several pages."""
+
 REQUEST_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0)
 
 RENAME_HOPS = 3
@@ -687,13 +692,44 @@ class HubClient:
         Sizes live here and nowhere else: the search response carries
         filenames only, which is why fit verdicts belong on the detail
         screen and not on a search row.
+
+        Follows `Link: rel="next"` cursors up to `MAX_TREE_PAGES` because HF
+        paginates `/tree?recursive=1&expand=true` at 50 entries per page.
         """
-        url = f"{self._base_url}/api/models/{repo}/tree/{revision}?recursive=1&expand=true"
-        payload = await self._get_json(
-            url, what=f"the file list for {repo!r}", cache_key=f"tree:{repo}@{revision}"
-        )
-        if not isinstance(payload, list):
-            raise HubError(f"Upstream sent an unexpected file list for {repo!r}.")
+        self._require_enabled()
+        cache_key = f"tree:{repo}@{revision}"
+        hit = self._cache.get(cache_key)
+        if hit is not None:
+            payload: list[Any] = hit[0]
+        else:
+            base_url = f"{self._base_url}/api/models/{repo}/tree/{revision}?recursive=1&expand=true"
+            what = f"the file list for {repo!r}"
+            payload = []
+            url = base_url
+            for _ in range(MAX_TREE_PAGES):
+                try:
+                    response = await self._send("GET", url, self._headers())
+                except httpx.HTTPError as exc:
+                    raise HubError(
+                        f"Could not reach {self._base_url} for {what} ({exc}). The catalogue "
+                        "needs outbound HTTPS; set `catalogueEnabled` off if this install has "
+                        "none.",
+                        status=503,
+                    ) from exc
+                if response.status_code >= 400:
+                    self._raise_for(response, what=what)
+                try:
+                    page = response.json()
+                except ValueError as exc:
+                    raise HubError(f"Upstream sent a non-JSON answer for {what} ({exc}).") from exc
+                if not isinstance(page, list):
+                    raise HubError(f"Upstream sent an unexpected file list for {repo!r}.")
+                payload.extend(page)
+                cursor = _next_cursor(response.headers.get("Link"))
+                if not cursor:
+                    break
+                url = str(httpx.URL(base_url).copy_merge_params({"cursor": cursor}))
+            self._cache.put(cache_key, payload)
 
         files: list[FileMetadata] = []
         for entry in payload:

@@ -260,6 +260,12 @@ class GgufMetadata:
     """The MoE expert tensors' share of `tensor_bytes` (0 for a dense
     model), under the same conditions. See `read_tensor_table`."""
 
+    lazy_bytes: int | None = None
+    """Tensors llama.cpp keeps lazily memory-mapped on disk in its default
+    `LLAMA_LAZY_MODE_AUTO` mode (`per_layer_token_embd.weight` > 4 GiB),
+    rather than allocating in GPU VRAM. 0 when none; None when the table
+    was not read or carried an unknown type."""
+
     has_classifier_tensors: bool = False
     """The tensor table names a `cls.*` classification head."""
 
@@ -699,6 +705,13 @@ GGML_TYPE_SIZES: dict[int, tuple[int, int]] = {
 # names in its placements. A shared expert (`_shexp`) is always active and
 # stays with the rest.
 _EXPERT_TENSOR = re.compile(r"_(?:ch)?exps(?:\.|$)")
+# llama.cpp's `lazy_read::add` (`src/llama-model-loader.cpp`, b13045): in
+# `LLAMA_LAZY_MODE_AUTO` (default), `per_layer_token_embd.weight` stays
+# memory-mapped on disk/host rather than occupying GPU VRAM when strictly
+# larger than 4 GiB (Qwen 4 PLE, Gemma 4 PLE, DeepSeek V4.1 / HY-V4-Flash
+# Engram tables).
+LAZY_AUTO_MIN_BYTES = 4 * 1024 * 1024 * 1024
+_LAZY_TENSOR_NAMES = frozenset({"per_layer_token_embd.weight"})
 _MAX_TENSORS = 1 << 20
 _MAX_DIMS = 8
 
@@ -714,6 +727,7 @@ DRAFT_NAME_RE = re.compile(r"^draft[-_.]", re.IGNORECASE)
 class _TensorTable:
     total: int | None
     experts: int | None
+    lazy: int | None
     classifier: bool
     nextn_blocks: frozenset[int]
     has_first_block: bool
@@ -726,11 +740,16 @@ def is_expert_tensor(name: str) -> bool:
     return _EXPERT_TENSOR.search(name) is not None
 
 
+def is_lazy_tensor(name: str, nbytes: int) -> bool:
+    return name in _LAZY_TENSOR_NAMES and nbytes > LAZY_AUTO_MIN_BYTES
+
+
 def _read_tensor_table(reader: _Reader, count: int) -> _TensorTable:
     """Sum every tensor's bytes and the experts' share, from the table alone,
     and note where any MTP head is."""
     total = 0
     experts = 0
+    lazy = 0
     known = True
     classifier = False
     nextn: set[int] = set()
@@ -764,9 +783,12 @@ def _read_tensor_table(reader: _Reader, count: int) -> _TensorTable:
         total += nbytes
         if is_expert_tensor(name):
             experts += nbytes
+        if is_lazy_tensor(name, nbytes):
+            lazy += nbytes
     return _TensorTable(
         total if known else None,
         experts if known else None,
+        lazy if known else None,
         classifier,
         frozenset(nextn),
         first_block,
@@ -824,6 +846,7 @@ def read_metadata_stream(
     # remote preflight's window is unchanged unless it asks for it.
     tensor_bytes: int | None = None
     expert_bytes: int | None = None
+    lazy_bytes: int | None = None
     classifier = False
     nextn_blocks: frozenset[int] | None = None
     first_block: bool | None = None
@@ -846,7 +869,7 @@ def read_metadata_stream(
         classifier = table.classifier
         markov_head = table.has_markov_head
         if tensors:
-            tensor_bytes, expert_bytes = table.total, table.experts
+            tensor_bytes, expert_bytes, lazy_bytes = table.total, table.experts, table.lazy
             nextn_blocks, first_block = table.nextn_blocks, table.has_first_block
 
     return GgufMetadata(
@@ -858,6 +881,7 @@ def read_metadata_stream(
         array_lengths=lengths,
         tensor_bytes=tensor_bytes,
         expert_bytes=expert_bytes,
+        lazy_bytes=lazy_bytes,
         has_classifier_tensors=classifier,
         nextn_blocks=nextn_blocks,
         has_first_block=first_block,

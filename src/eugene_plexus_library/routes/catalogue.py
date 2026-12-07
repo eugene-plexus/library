@@ -620,12 +620,15 @@ async def preflight_catalogue_file(
     client = _client(request, source)
     config: ConfigStore = request.app.state.config_store
 
-    # The candidate's whole size, so a split model is not scored as its
-    # first shard alone — which understates it by every other shard.
+    # The candidate's whole size and sibling shards, so a split model is not
+    # scored as its first shard alone — and preflight can sum MoE expert and
+    # lazy PLE/Engram bytes across every shard.
     candidate_size: int | None = None
+    shard_paths: list[str] | None = None
     try:
         files = await client.tree(repo, revision=revision)
         candidate_size = catalogue_mod.candidate_size(files, file)
+        shard_paths = catalogue_mod.candidate_shards(files, file) or None
     except HubError as exc:
         # A failure here costs precision, not the answer: fall back to
         # the probed file's own size from its HEAD.
@@ -644,6 +647,7 @@ async def preflight_catalogue_file(
             context_length=contextLength or config.guidance_context_length(),
             kv_cache_type=kvCacheType,
             candidate_size=candidate_size,
+            shard_paths=shard_paths,
         )
     except HubError as exc:
         raise _from_hub_error(exc) from exc

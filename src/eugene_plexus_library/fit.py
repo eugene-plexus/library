@@ -584,6 +584,7 @@ def compute(
     kv_cache_type: KvCacheType = KvCacheType.f16,
     overhead_bytes: int = DEFAULT_OVERHEAD_BYTES,
     expert_bytes: int | None = None,
+    lazy_bytes: int | None = None,
 ) -> Fit:
     """Score one candidate. Reports its own inputs, always.
 
@@ -596,9 +597,23 @@ def compute(
     a dense model, None when unknown). It does not change the verdict,
     which is about whether the bytes fit anywhere; it decides `offload`,
     how a `tight` or `split` would run (moe-aware-fit §1.3).
+
+    `lazy_bytes` is the share of `weights_bytes` that llama.cpp keeps
+    lazily memory-mapped on disk (`per_layer_token_embd.weight` > 4 GiB
+    in `LLAMA_LAZY_MODE_AUTO`) rather than loading into GPU VRAM. It is
+    subtracted from `weightsBytes` for the `spill` model and stated in
+    `notes`.
     """
     shape = shape or ModelShape()
-    kv_bytes, basis, notes = _kv_term(shape, weights_bytes, context_length, kv_cache_type)
+    lazy_excluded = min(weights_bytes, lazy_bytes) if lazy_bytes and lazy_bytes > 0 else 0
+    loaded_weights = weights_bytes - lazy_excluded
+    kv_bytes, basis, notes = _kv_term(shape, loaded_weights, context_length, kv_cache_type)
+    if lazy_excluded > 0:
+        notes.append(
+            f"excludes {format_bytes(lazy_excluded)} of lazy-read embedding weights "
+            "(per_layer_token_embd.weight) that llama.cpp keeps memory-mapped on disk "
+            "instead of loading into graphics memory (requires mmap)"
+        )
     if basis is Basis.metadata and shape.attention_layers is None and shape.block_count:
         notes.append(
             f"assumed all {shape.block_count} layers hold a KV cache. A hybrid "
@@ -635,21 +650,22 @@ def compute(
     if budget.source == Source.override:
         notes.append("scored against a caller-supplied budget, not this host's detected memory")
 
-    required = weights_bytes + kv_bytes + overhead_total
+    required = loaded_weights + kv_bytes + overhead_total
     verdict = _verdict(required, budget)
     if budget.unifiedMemory:
         notes += _unified_notes(budget, required, context_length, verdict)
     offload = offload_for(
         verdict,
-        weights_bytes=weights_bytes,
+        weights_bytes=loaded_weights,
         expert_bytes=expert_bytes,
         kv_bytes=kv_bytes,
         overhead_bytes=overhead_total,
         budget=budget,
     )
     if offload is FitOffload.experts:
+        non_expert = max(0, loaded_weights - (expert_bytes or 0))
         notes.append(
-            f"a mixture-of-experts model: its {format_bytes(weights_bytes - (expert_bytes or 0))} "
+            f"a mixture-of-experts model: its {format_bytes(non_expert)} "
             "of non-expert weights and the cache fit on the card, so llama.cpp can keep every "
             f"layer there and move expert weights ({format_bytes(expert_bytes)}) to system memory"
         )
@@ -657,7 +673,7 @@ def compute(
         verdict=verdict,
         model=FitModelKind.spill,
         requiredBytes=required,
-        weightsBytes=weights_bytes,
+        weightsBytes=loaded_weights,
         kvCacheBytes=kv_bytes,
         overheadBytes=overhead_total,
         contextLength=context_length,
@@ -666,6 +682,7 @@ def compute(
         basis=basis,
         budget=budget,
         expertBytes=expert_bytes,
+        lazyBytes=lazy_bytes,
         offload=offload,
         notes=notes,
     )
@@ -860,7 +877,7 @@ def offload_for(
         return None
     if expert_bytes <= 0:
         return FitOffload.layers
-    on_card = weights_bytes - expert_bytes + kv_bytes + overhead_bytes
+    on_card = max(0, weights_bytes - expert_bytes) + kv_bytes + overhead_bytes
     return FitOffload.experts if on_card <= (budget.vramFreeBytes or 0) else FitOffload.layers
 
 
@@ -873,6 +890,7 @@ def max_context_experts_in_ram(
     kv_cache_type: KvCacheType = KvCacheType.f16,
     overhead_bytes: int = DEFAULT_OVERHEAD_BYTES,
     ceiling: int | None = None,
+    lazy_bytes: int | None = None,
 ) -> int | None:
     """Longest context with every layer on the card and experts in system memory.
 
@@ -892,13 +910,14 @@ def max_context_experts_in_ram(
     ram_available = budget.ramAvailableBytes or 0
     if vram_free <= 0 or budget.unifiedMemory:
         return None
+    loaded_weights = max(0, weights_bytes - (lazy_bytes if lazy_bytes and lazy_bytes > 0 else 0))
     overhead = overhead_for(budget, overhead_bytes)
-    on_card = vram_free - overhead - (weights_bytes - expert_bytes) - fixed
+    on_card = vram_free - overhead - max(0, loaded_weights - expert_bytes) - fixed
     if on_card <= 0:
         return None
     # Everything must also fit somewhere: weights + cache + overhead within
     # the card and system memory together.
-    overall = vram_free + ram_available - overhead - weights_bytes - fixed
+    overall = vram_free + ram_available - overhead - loaded_weights - fixed
     context = int(min(on_card, overall) // per_token)
     limit = ceiling if ceiling is not None else shape.context_length
     if limit:
@@ -916,6 +935,7 @@ def max_context_that_fits(
     kv_cache_type: KvCacheType = KvCacheType.f16,
     overhead_bytes: int = DEFAULT_OVERHEAD_BYTES,
     ceiling: int | None = None,
+    lazy_bytes: int | None = None,
 ) -> int | None:
     """Largest context whose weights + KV + overhead stay in free VRAM.
 
@@ -938,7 +958,8 @@ def max_context_that_fits(
     available = (vram_free if vram_free else (budget.ramAvailableBytes or 0)) - overhead_for(
         budget, overhead_bytes
     )
-    available -= weights_bytes + fixed
+    loaded_weights = max(0, weights_bytes - (lazy_bytes if lazy_bytes and lazy_bytes > 0 else 0))
+    available -= loaded_weights + fixed
     if available <= 0:
         return None
 

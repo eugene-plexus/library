@@ -321,6 +321,17 @@ def _lacks_expert_bytes(model: LibraryModel) -> bool:
     )
 
 
+def _lacks_lazy_bytes(model: LibraryModel) -> bool:
+    """A GGUF entry cached before `lazyBytes` was recorded (PLE/Engram tables).
+
+    Re-read once so models with a lazy-read `per_layer_token_embd.weight`
+    tensor (> 4 GiB) do not get scored as if those bytes sit in GPU VRAM.
+    """
+    return (
+        model.format is ModelFormat.gguf and model.gguf is not None and model.gguf.lazyBytes is None
+    )
+
+
 class Scanner:
     """Walks roots and produces models.
 
@@ -637,6 +648,7 @@ class Scanner:
             cached is not None
             and cached.ollama is not None
             and not _lacks_expert_bytes(cached)
+            and not _lacks_lazy_bytes(cached)
             and not _lacks_speculation(cached)
         ):
             built = cached
@@ -1139,6 +1151,7 @@ class Scanner:
             if (
                 cached is not None
                 and not _lacks_expert_bytes(cached)
+                and not _lacks_lazy_bytes(cached)
                 and not _lacks_speculation(cached)
                 # V4's head can live in another shard. Old cached scans
                 # recorded only the first shard's drafting tensors.
@@ -1184,6 +1197,11 @@ class Scanner:
                 metadata.expert_bytes = (
                     metadata.expert_bytes + part.expert_bytes
                     if metadata.expert_bytes is not None and part.expert_bytes is not None
+                    else None
+                )
+                metadata.lazy_bytes = (
+                    metadata.lazy_bytes + part.lazy_bytes
+                    if metadata.lazy_bytes is not None and part.lazy_bytes is not None
                     else None
                 )
                 if metadata.architecture == "deepseek4":
@@ -1343,6 +1361,7 @@ class Scanner:
         declared = metadata.name
         sampling = metadata.recommended_sampling
         expert_bytes = metadata.expert_bytes
+        lazy_bytes = metadata.lazy_bytes
 
         return LibraryModel(
             id=model_id(path),
@@ -1376,6 +1395,7 @@ class Scanner:
                 shardCount=len(shards) + 1,
                 vocabSize=metadata.vocab_size,
                 expertBytes=expert_bytes,
+                lazyBytes=lazy_bytes,
                 chatTemplateFallback=fallback_for(metadata),
                 projectorPath=projector.path if projector is not None else None,
                 speculation=GgufSpeculation(mtpHead=metadata.mtp_head, draftFiles=[]),
