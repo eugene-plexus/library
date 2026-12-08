@@ -283,6 +283,8 @@ def test_every_source_is_searched_together_and_each_result_says_where_from(
         {
             "id": "list:engines:strata:IQ2_XS",
             "format": "gguf",
+            # Row 67a: what the file does, when the list said; this one did not.
+            "task": None,
             "architecture": "qwen4exp",
             "quantization": "IQ2_XS",
             "file": "Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf",

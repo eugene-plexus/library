@@ -1,5 +1,5 @@
 {
-  "source": "eugene-plexus/agent 9a241c5: operations.flag_class(engine, field) for every field of every adapter flag_schema(). Regenerate with tests/fixtures/engine_flags.py.",
+  "source": "eugene-plexus/agent da28805: operations.flag_class(engine, field) for every field of every adapter flag_schema(). Regenerate with tests/fixtures/engine_flags.py.",
   "engines": {
     "kev": {
       "fallback": "path"
@@ -47,6 +47,15 @@
       "adapterPath": "path",
       "trustRemoteCode": "owner",
       "chatTemplate": "operations"
+    },
+    "sd_cpp": {
+      "maxVramGiB": "operations",
+      "offloadToCpu": "operations",
+      "vaeTiling": "operations",
+      "threads": "operations",
+      "steps": "operations",
+      "cfgScale": "operations",
+      "samplingMethod": "operations"
     },
     "strata": {
       "speedProjection": "operations",

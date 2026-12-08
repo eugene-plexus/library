@@ -269,6 +269,9 @@ def stocked(
         ({"extraArgs": ["--api-key", "x"]}, "extraArgs"),
         ({"flags": {"chatTemplateFile": "/home/me/.eugene/node.yaml"}}, "flags.chatTemplateFile"),
         ({"flags": {"projectorPath": "/elsewhere/mmproj.gguf"}}, "flags.projectorPath"),
+        # Row 67a: an image model's parts and LoRAs are files, as a path flag is.
+        ({"slots": {"vae": "/etc/shadow"}}, "slots.vae"),
+        ({"loras": [{"path": "/home/me/.ssh/id_ed25519", "weight": 1}]}, "loras[0]"),
     ],
 )
 def test_models_cannot_write_a_profile_that_reaches_past_running_a_model(

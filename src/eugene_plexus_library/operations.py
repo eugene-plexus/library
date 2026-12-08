@@ -298,6 +298,18 @@ OPERATIONS_FLAGS: frozenset[tuple[str, str]] = frozenset(
         )
     ]
     + [("strata", key) for key in ("speedProjection", "gpus", "layerSplit")]
+    + [
+        ("sd_cpp", key)
+        for key in (
+            "maxVramGiB",
+            "offloadToCpu",
+            "vaeTiling",
+            "threads",
+            "steps",
+            "cfgScale",
+            "samplingMethod",
+        )
+    ]
 )
 ENGINE_NAMES = {
     "llama_cpp": "llama.cpp",
@@ -305,6 +317,7 @@ ENGINE_NAMES = {
     "mlx": "MLX",
     "kev": "Kev",
     "strata": "Strata",
+    "sd_cpp": "stable-diffusion.cpp",
 }
 #: A negative number written as text (`tensorSplit: "-1"`), as the agent
 #: reads one: the whole value, after spaces.
@@ -411,6 +424,7 @@ def refuse_owner_fields(request: Request, spec: Any, previous: Any = None) -> No
         if getattr(spec, field, None) and not kept(field):
             raise _owner_field(field, what, moved=moved)
     roots = request.app.state.config_store.model_roots()
+    _refuse_parts_outside(spec, previous, roots)
     flags = getattr(spec, "flags", None) or {}
     before = (getattr(previous, "flags", None) or {}) if previous is not None else {}
     changed_path: str | None = None
@@ -473,6 +487,20 @@ def refuse_owner_fields(request: Request, spec: Any, previous: Any = None) -> No
                     f"Only the owner can keep {what} ({field}) with another file or program "
                     f"({changed_path}). Leave {changed_path} as it was, or ask the owner.",
                 )
+
+
+def _refuse_parts_outside(spec: Any, previous: Any, roots: list[Any]) -> None:
+    """Row 67a: an image model's parts and LoRAs reach the engine as files,
+    as a path flag does, so a new or changed one must lie in a Library folder."""
+    before = (getattr(previous, "slots", None) or {}) if previous is not None else {}
+    for key, value in (getattr(spec, "slots", None) or {}).items():
+        path = getattr(value, "root", value)
+        if path not in (None, "") and getattr(before.get(key), "root", before.get(key)) != path:
+            _refuse_outside(f"slots.{key}", path, roots)
+    kept = {e.path for e in (getattr(previous, "loras", None) or [])} if previous else set()
+    for index, entry in enumerate(getattr(spec, "loras", None) or []):
+        if entry.path not in kept:
+            _refuse_outside(f"loras[{index}]", entry.path, roots)
 
 
 def _refuse_outside(field: str, value: Any, roots: list[Any]) -> None:
