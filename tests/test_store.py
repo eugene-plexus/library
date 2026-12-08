@@ -434,3 +434,37 @@ def test_find_by_path_normalizes(tmp_path: Path, store: StateStore) -> None:
     store.replace_models([_model(path)], scanned_at=datetime.now(tz=UTC))
 
     assert store.find_by_path(str(tmp_path / "sub" / ".." / "sub" / "m.gguf")) is not None
+
+
+def test_a_profile_keeps_its_slots_and_lora_stack(tmp_path: Path) -> None:
+    """Row 67a: an image model's slot choices and its LoRA stack, in order,
+    survive a save, a replace and a restart."""
+    from eugene_plexus_library._generated.models import EngineKind, LoraStackEntry
+
+    path = tmp_path / "state.json"
+    identifier = model_id(tmp_path / "flux.gguf")
+    first = StateStore(path)
+    first.replace_models([_model(tmp_path / "flux.gguf")], scanned_at=datetime.now(tz=UTC))
+    spec = ModelProfileSpec(
+        name="klein + my vae",
+        engine=EngineKind.sd_cpp,
+        slots={"vae": "/lib/my-vae.safetensors", "llm": "/lib/qwen3-4b.gguf"},
+        loras=[
+            LoraStackEntry(path="/lib/a.safetensors", weight=0.8),
+            LoraStackEntry(path="/lib/b.safetensors", weight=-0.3),
+        ],
+    )
+    made = first.create_profile(identifier, spec)
+    replaced = first.replace_profile(identifier, made.id, spec)
+    assert replaced is not None
+    second = StateStore(path)
+    second.load()
+    [stored] = second.list_profiles(identifier)
+    assert {k: v.root for k, v in (stored.slots or {}).items()} == {
+        "vae": "/lib/my-vae.safetensors",
+        "llm": "/lib/qwen3-4b.gguf",
+    }
+    assert [(lora.path, lora.weight) for lora in stored.loras or []] == [
+        ("/lib/a.safetensors", 0.8),
+        ("/lib/b.safetensors", -0.3),
+    ]

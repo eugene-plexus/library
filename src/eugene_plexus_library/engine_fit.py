@@ -65,6 +65,10 @@ class Question:
 
     budget: MemoryBudget
     context_length: int
+    #: The `image` fit's size (row 67a); None takes its defaults.
+    width: int | None = None
+    height: int | None = None
+    batch: int | None = None
 
 
 def _name(path: str | None) -> str | None:
@@ -228,6 +232,19 @@ def _share_words(result: Fit, utilization: float, max_context: int | None) -> st
     )
 
 
+def _image_words(result: Fit) -> str:
+    need = _gib(result.requiredBytes)
+    if result.verdict is FitVerdict.fits:
+        return f"needs about {need} with its parts and fits in free graphics memory"
+    if result.verdict is FitVerdict.tight:
+        return f"needs about {need}: it fits once other programs free graphics memory"
+    if result.verdict is FitVerdict.split:
+        return f"needs about {need}: part of it runs from system memory, which is slower"
+    if result.verdict is FitVerdict.no:
+        return f"needs about {need}, more than this machine has"
+    return f"needs about {need}; this machine's graphics memory is not known"
+
+
 def _table_row(table: Sequence[EngineTableFit], file: str | None) -> EngineTableFit | None:
     if not file:
         return None
@@ -251,6 +268,22 @@ def engine_fit(sizing: Sizing, engine: EligibilityEngine, question: Question) ->
         return answer
     if sizing.weights_bytes is None:
         return not_estimated("its size is not known yet: pick a version for a fit", kind)
+    if kind is FitModelKind.image:
+        image = fit_mod.compute_image(
+            weights_bytes=sizing.weights_bytes,
+            budget=question.budget,
+            width=question.width,
+            height=question.height,
+            batch=question.batch,
+        )
+        return EngineFit(
+            estimated=True,
+            verdict=image.verdict,
+            model=kind,
+            reason=_image_words(image),
+            requiredBytes=image.requiredBytes,
+            approximate=True,
+        )
     context = question.context_length
     if kind is FitModelKind.reserved_share:
         utilization = declared.gpuMemoryUtilization

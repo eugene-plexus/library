@@ -112,6 +112,9 @@ class SafetensorsHeader:
     elements: dict[str, int] = field(default_factory=dict)
     """Stored elements per tensor, which is what `mlx_parameters` needs to
     tell packed storage from parameters."""
+    shapes: dict[str, list[int]] = field(default_factory=dict)
+    """Each tensor's declared shape: a LoRA's rank and a CLIP encoder's
+    width are read from these (row 67a)."""
 
     @property
     def dominant_dtype(self) -> str | None:
@@ -222,6 +225,7 @@ def parse_header(raw: bytes, *, name: str = "<stream>") -> SafetensorsHeader:
     parameters = 0
     dtype_counts: dict[str, int] = {}
     elements: dict[str, int] = {}
+    shapes: dict[str, list[int]] = {}
     for tensor_name, entry in header.items():
         if not isinstance(entry, dict):
             raise SafetensorsError(f"{name}: tensor {tensor_name!r} is not an object")
@@ -237,6 +241,7 @@ def parse_header(raw: bytes, *, name: str = "<stream>") -> SafetensorsHeader:
         parameters += count
         dtype_counts[dtype] = dtype_counts.get(dtype, 0) + count
         elements[tensor_name] = count
+        shapes[tensor_name] = list(shape)
 
     return SafetensorsHeader(
         header_bytes=8 + len(raw),
@@ -245,6 +250,7 @@ def parse_header(raw: bytes, *, name: str = "<stream>") -> SafetensorsHeader:
         dtype_counts=dtype_counts,
         metadata=metadata,
         elements=elements,
+        shapes=shapes,
     )
 
 

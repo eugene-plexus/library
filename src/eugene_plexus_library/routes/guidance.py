@@ -149,6 +149,9 @@ async def get_model_fit(
         default=None, gt=0, le=1, description=SHARE_DESCRIPTION
     ),
     vramTotalBytes: int | None = Query(default=None, ge=0, description=VRAM_TOTAL_DESCRIPTION),
+    width: int | None = Query(default=None, ge=1, description="Image width (`fitModel=image`)."),
+    height: int | None = Query(default=None, ge=1, description="Image height (`fitModel=image`)."),
+    batch: int | None = Query(default=None, ge=1, description="Images at once (`fitModel=image`)."),
 ) -> ModelFit:
     """Will a model already on this disk run here, and at what context?
 
@@ -220,6 +223,19 @@ async def get_model_fit(
         gpu_count_override=gpuCount,
         vram_total_override=vramTotalBytes,
     )
+    if kind is FitModelKind.image:
+        # Row 67a: an image model's fit has no context; its term is the size.
+        return ModelFit(
+            modelId=model.id,
+            path=model.path,
+            fit=fit_mod.compute_image(
+                weights_bytes=model_fit.weights_of(model),
+                budget=budget,
+                width=width,
+                height=height,
+                batch=batch,
+            ),
+        )
     context = contextLength or config.guidance_context_length()
     shape = _shape_for(model)
     # The disk footprint includes an optional vision projector. Merely

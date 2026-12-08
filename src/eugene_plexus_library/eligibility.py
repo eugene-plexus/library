@@ -48,6 +48,10 @@ _RANK = {
 }
 _LAST = 1_000_000
 
+#: A task in an engine's words and a model's (row 67a).
+_TASK_WORDS = {"text": "runs language models", "image_generation": "runs image models"}
+_TASK_IS = {"text": "is a language model", "image_generation": "makes images"}
+
 # Past this many names a list is counted, not read out: llama.cpp declares
 # every architecture its build knows, well over a hundred.
 _NAMES_READ_OUT = 4
@@ -73,6 +77,25 @@ class Facts:
     #: The file's name without its folder: a GGUF's first shard (LS4). None
     #: on a candidate that names a repo rather than a file.
     file: str | None = None
+    #: What the model does (row 67a); absent on a model or candidate is text.
+    task: str = "text"
+    #: Why no engine runs it at all, when that is so: a LoRA or an image
+    #: model's part is never run alone, and a layout no engine loads (a
+    #: diffusers folder without a UNet) says so (row 67a).
+    not_runnable: str | None = None
+
+
+def _not_runnable(model: LibraryModel) -> str | None:
+    kind = _value(model.kind) if model.kind is not None else "model"
+    if kind == "lora":
+        return (
+            "is a LoRA: it is applied on top of a model from that model's profile, never run alone"
+        )
+    if kind == "component":
+        return "is one part of an image model (a VAE or text encoder), never run alone"
+    if model.image is not None and model.image.engineNote:
+        return model.image.engineNote
+    return None
 
 
 def facts_of_model(model: LibraryModel) -> Facts:
@@ -86,6 +109,8 @@ def facts_of_model(model: LibraryModel) -> Facts:
         prepared_for=_value(model.prepared.engine) if model.prepared else None,
         # Either separator: a path as the library's own host spells it.
         file=PureWindowsPath(model.path).name if model.path else None,
+        task=_value(model.task) if model.task is not None else "text",
+        not_runnable=_not_runnable(model),
     )
 
 
@@ -99,6 +124,7 @@ def facts_of_candidate(candidate: EligibilityCandidate) -> Facts:
         read=False,
         approximate=bool(candidate.approximate),
         file=candidate.file,
+        task=_value(candidate.task) if candidate.task is not None else "text",
     )
 
 
@@ -155,6 +181,14 @@ def _check(facts: Facts, need: ModelRequirement, engine: str) -> tuple[str | Non
     `preparedFor` means models prepared for that engine itself (LS3)."""
     if facts.format != _value(need.format):
         return f"loads {_value(need.format)} models, and this one is {facts.format}", []
+    # Row 67a: the task decides before any finer term. An absent task on a
+    # requirement is text: an engine from before image models loads only
+    # language models, whatever format it reads.
+    wanted_task = _value(need.task) if need.task is not None else "text"
+    if facts.task != wanted_task:
+        runs = _TASK_WORDS.get(wanted_task, wanted_task)
+        this_one = _TASK_IS.get(facts.task, facts.task)
+        return f"{runs}, and this one {this_one}", []
     assumed: list[str] = []
     if facts.format == "prepared":
         wanted = _value(need.preparedFor) if need.preparedFor is not None else engine
@@ -224,6 +258,20 @@ def _preference(need: ModelRequirement) -> int:
 def _judge_engine(facts: Facts, engine: EligibilityEngine) -> tuple[EngineVerdict, bool]:
     """One model against one engine, and whether the verdict rests on a guess."""
     met: list[tuple[ModelRequirement, list[str]]] = []
+    if facts.not_runnable is not None:
+        return (
+            EngineVerdict(
+                engine=engine.engine,
+                available=engine.available,
+                installable=bool(engine.installable),
+                experimental=bool(engine.experimental),
+                verdict=EngineVerdictKind.no,
+                reason=f"this {facts.not_runnable}"
+                if facts.not_runnable.startswith("is ")
+                else facts.not_runnable,
+            ),
+            False,
+        )
     for need in engine.accepts:
         failure, assumed = _check(facts, need, _value(engine.engine))
         if failure is None:

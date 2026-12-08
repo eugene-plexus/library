@@ -190,6 +190,40 @@ def _users(
     return out
 
 
+def _profile_users(
+    profiles: Iterable[tuple[LibraryModel, Any]], skip: set[str]
+) -> dict[tuple[Any, ...], list[ModelRef]]:
+    """Each file a profile names (row 67a): an image model's slot choices
+    and its LoRA stack, by each of the file's `_marks`. A profile of a model
+    being deleted does not hold anything."""
+    out: dict[tuple[Any, ...], list[ModelRef]] = {}
+    for owner, profile in profiles:
+        if owner.id in skip:
+            continue
+        named = [
+            *(getattr(v, "root", v) for v in (profile.slots or {}).values()),
+            *(entry.path for entry in profile.loras or []),
+        ]
+        ref = ModelRef(id=owner.id, name=f"{owner.name} (profile {profile.name})")
+        for path in named:
+            if not isinstance(path, str) or not path:
+                continue
+            for mark in _marks(path):
+                refs = out.setdefault(mark, [])
+                if all(r.name != ref.name for r in refs):
+                    refs.append(ref)
+    return out
+
+
+def _named_by_profiles(path: str, users: dict[tuple[Any, ...], list[ModelRef]]) -> list[ModelRef]:
+    found: list[ModelRef] = []
+    for mark in _marks(path):
+        for ref in users.get(mark, []):
+            if all(r.name != ref.name for r in found):
+                found.append(ref)
+    return found
+
+
 def _used_by(path: str, users: dict[tuple[Any, ...], list[LibraryModel]]) -> list[LibraryModel]:
     found: list[LibraryModel] = []
     for mark in _marks(path):
@@ -274,17 +308,22 @@ def plan(
     operations: Iterable[dict[str, Any]] = (),
     also: Iterable[str] = (),
     roots: Sequence[Path] | None = None,
+    profiles: Iterable[tuple[LibraryModel, Any]] = (),
 ) -> Plan:
     """What deleting `model` (and the models in `also` with it) would
     remove and keep. A file is kept when a model not being deleted names it.
 
     With `roots` (the writable Library folders), a file outside them is
     neither removed nor kept: it is left out of the plan, and the plan is
-    refused naming it (library#20)."""
+    refused naming it (library#20).
+
+    `profiles` are every saved profile with its model: a file a profile
+    names (an image model's slot choice or LoRA, row 67a) is kept too."""
     downloads = list(downloads)
     operations = list(operations)
     skip = {model.id, *also}
     users = _users(listed, skip)
+    named = _profile_users(profiles, skip)
     files: list[ModelFile] = []
     kept: list[KeptModelFile] = []
     stray: str | None = None
@@ -292,15 +331,10 @@ def plan(
         if roots is not None and held_by(f.path, roots) is None:
             stray = stray or f.path
             continue
-        others = _used_by(f.path, users)
+        others = [ModelRef(id=o.id, name=o.name) for o in _used_by(f.path, users)]
+        others += _named_by_profiles(f.path, named)
         if others:
-            kept.append(
-                KeptModelFile(
-                    path=f.path,
-                    sizeBytes=f.sizeBytes,
-                    usedBy=[ModelRef(id=o.id, name=o.name) for o in others],
-                )
-            )
+            kept.append(KeptModelFile(path=f.path, sizeBytes=f.sizeBytes, usedBy=others))
         else:
             files.append(f)
     prepared_from = [

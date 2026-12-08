@@ -13,6 +13,12 @@ earns trust or quietly loses a model somebody downloaded.
 | GGUF, split | the **first** shard | the other shards individually |
 | safetensors | the **directory** | `blobs/`, `refs/`, `.no_exist/`, adapters |
 | prepared | its `<name>.eugene-prepared.json` | nothing: the engine's files are not read |
+| image model (row 67a) | one `.safetensors`/`.gguf` of diffusion weights | its VAE, encoders |
+| diffusers (row 67a) | the folder holding `model_index.json` | its `unet/`, `vae/`, ... |
+| LoRA (row 67a) | one `.safetensors` of `lora_*` tensors (kind `lora`) | nothing |
+
+An image model's VAE and text encoders are items of kind `component`,
+paired with it when they sit in the same folder. A LoRA is never run alone.
 
 ## Everything skipped is reported
 
@@ -49,13 +55,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import prepared
+from . import image_files, prepared
 from ._generated.models import (
     DraftFile,
     DraftKind,
     GgufDetail,
     GgufSpeculation,
     KevCheckpointDetail,
+    LibraryItemKind,
     LibraryModel,
     MlxQuantization,
     ModelCapabilities,
@@ -229,6 +236,8 @@ def _with_drafts(model: LibraryModel, drafts: list[_Draft], paired: set[str]) ->
     """
     if model.format is not ModelFormat.gguf or model.gguf is None:
         return model
+    if model.kind not in (None, LibraryItemKind.model) or model.image is not None:
+        return model  # Row 67a: an image model, a component or a LoRA drafts nothing.
     detail = model.gguf
     mine: list[_Draft] = []
     for draft in drafts:
@@ -306,6 +315,19 @@ def _draft_skip_detail(draft: _Draft, paired: set[str]) -> str:
     )
 
 
+def _gguf_item(model: LibraryModel, metadata: gguf.GgufMetadata) -> LibraryModel:
+    """A built GGUF as the item it is (row 67a): a language model stays as
+    built, marked `kind: model`; diffusion weights become an image model; a
+    T5 encoder a component; a LoRA a `lora`."""
+    if model.status is not ModelStatus.present:
+        return model
+    found = image_files.classify_gguf(
+        kv=metadata.kv, tensor_names=metadata.tensor_names, general_type=metadata.general_type
+    )
+    item = image_files.as_item(model, found)
+    return item if item is not None else model.model_copy(update={"kind": LibraryItemKind.model})
+
+
 def _lacks_expert_bytes(model: LibraryModel) -> bool:
     """A GGUF entry cached before the tensor table was read (2026-09-30).
 
@@ -374,6 +396,8 @@ class Scanner:
                 self._scan_root(root, result, seen, store=normalize(root) in stores)
             )
         result.models = prepared.link_sources(result.models)
+        # Row 67a: an image model's VAE and text encoders, from beside it.
+        result.models = image_files.pair_companions(result.models)
         return result
 
     def _scan_root(
@@ -473,6 +497,10 @@ class Scanner:
                 continue
             ancestors = ancestors | {identity}
             yield current
+            if (current / image_files.MODEL_INDEX).is_file():
+                # A diffusers folder is one image model (row 67a): its
+                # unet/, vae/ and text_encoder/ folders are its parts.
+                continue
             if (current / prepared.ENGINE_FILES_MARKER).is_file():
                 # An engine's own folder: nothing below it is a model (B44).
                 result.skipped.append(
@@ -582,6 +610,16 @@ class Scanner:
                         self.counters.models_found += 1
             if prepared_adapter.detect_folder(directory, names):
                 return  # the engine's own files (B44)
+
+        if image_files.MODEL_INDEX in names:
+            model = self._diffusers_model(directory, root)
+            result.files_scanned += 1
+            self.counters.files_scanned += 1
+            if model.id not in seen:
+                seen.add(model.id)
+                result.models.append(model)
+                self.counters.models_found += 1
+            return
 
         # Folder-based model formats (Kev checkpoints, safetensors, or custom
         # registered folder adapters) claim the directory before loose files.
@@ -813,14 +851,10 @@ class Scanner:
             return True
 
         if safetensors.CONFIG_NAME not in names:
-            result.skipped.append(
-                SkippedPath(
-                    path=str(directory),
-                    reason=SkipReason.not_a_model,
-                    detail=f"{SAFETENSORS_SUFFIX} files with no {safetensors.CONFIG_NAME}",
-                )
-            )
-            return True
+            # Row 67a: single-file safetensors with no config.json are each
+            # read on their own (an image model, its VAE or text encoder, a
+            # LoRA), and a GGUF beside them is still a model.
+            return False
 
         # A HuggingFace cache keeps one snapshot directory per revision.
         # Keep the one refs/main names and report the rest; otherwise the
@@ -1031,6 +1065,7 @@ class Scanner:
         seen: set[str],
     ) -> None:
         ggufs: list[os.DirEntry[str]] = []
+        single_files: list[os.DirEntry[str]] = []
 
         for entry in entries:
             lower = entry.name.lower()
@@ -1042,6 +1077,9 @@ class Scanner:
                         detail="partial download",
                     )
                 )
+                continue
+            if lower.endswith(SAFETENSORS_SUFFIX):
+                single_files.append(entry)
                 continue
             adapter = self._registry.detect_file(entry.name)
             if adapter is not None:
@@ -1063,6 +1101,117 @@ class Scanner:
 
         if ggufs:
             self._handle_ggufs(root, ggufs, result, seen)
+        for entry in single_files:
+            self._handle_single_safetensors(entry, root, result, seen)
+
+    def _handle_single_safetensors(
+        self, entry: os.DirEntry[str], root: Path, result: ScanResult, seen: set[str]
+    ) -> None:
+        """One `.safetensors` with no `config.json` beside it (row 67a).
+
+        Its header's tensor names say what it is: an image model (a whole
+        checkpoint or a diffusion network), a VAE or text encoder, or a LoRA.
+        Anything else is skipped with that reason, as every such file was
+        before row 67a."""
+        result.files_scanned += 1
+        self.counters.files_scanned += 1
+        self.counters.current_path = entry.path
+        path = Path(entry.path)
+        if safetensors.shard_position(path) is not None:
+            result.skipped.append(
+                SkippedPath(
+                    path=entry.path,
+                    reason=SkipReason.not_a_model,
+                    detail=f"part of a split {SAFETENSORS_SUFFIX} file with no "
+                    f"{safetensors.CONFIG_NAME}",
+                )
+            )
+            return
+        try:
+            stat = path.stat()
+            header = safetensors.read_header(path)
+        except (OSError, safetensors.SafetensorsError) as exc:
+            result.skipped.append(
+                SkippedPath(
+                    path=entry.path,
+                    reason=SkipReason.unreadable_header,
+                    detail=f"cannot read: {_cause(exc)}",
+                )
+            )
+            return
+        names = sorted(header.elements)
+        found = image_files.classify(names, shapes=header.shapes, metadata=header.metadata)
+        if found.kind in (image_files.UNKNOWN, image_files.LLM):
+            result.skipped.append(
+                SkippedPath(
+                    path=entry.path,
+                    reason=SkipReason.not_a_model,
+                    detail=(
+                        f"{SAFETENSORS_SUFFIX} file with no {safetensors.CONFIG_NAME}, and its "
+                        "tensors are not an image model, its VAE or text encoder, or a LoRA"
+                    ),
+                )
+            )
+            return
+        base = LibraryModel(
+            id=model_id(path),
+            path=str(path),
+            root=str(root),
+            format=ModelFormat.safetensors,
+            name=display_name(path),
+            status=ModelStatus.present,
+            sizeBytes=stat.st_size,
+            fileCount=1,
+            architecture=found.family,
+            parameters=header.parameters or None,
+            capabilities=ModelCapabilities(chat=False),
+            files=[ModelFile(path=str(path), role=ModelFileRole.weights, sizeBytes=stat.st_size)],
+            safetensors=SafetensorsDetail(dtype=header.dominant_dtype, shardCount=1),
+            modifiedAt=_timestamp(stat),
+        )
+        item = image_files.as_item(base, found)
+        if item is not None and item.id not in seen:
+            seen.add(item.id)
+            result.models.append(item)
+            self.counters.models_found += 1
+
+    def _diffusers_model(self, directory: Path, root: Path) -> LibraryModel:
+        """A diffusers folder as one image model (row 67a)."""
+        files = image_files.diffusers_files(directory)
+        try:
+            stat = directory.stat()
+            modified: datetime | None = _timestamp(stat)
+        except OSError:
+            modified = None
+        base = LibraryModel(
+            id=model_id(directory),
+            path=str(directory),
+            root=str(root),
+            format=ModelFormat.safetensors,
+            name=display_name(directory),
+            status=ModelStatus.present,
+            sizeBytes=sum(f.sizeBytes or 0 for f in files),
+            fileCount=max(len(files), 1),
+            architecture=image_files.diffusers_architecture(directory),
+            capabilities=ModelCapabilities(chat=False),
+            files=files,
+            safetensors=SafetensorsDetail(
+                repoId=safetensors.hf_repo_id(directory),
+                revision=safetensors.hf_revision(directory),
+            ),
+            modifiedAt=modified,
+        )
+        model = image_files.as_image_model(
+            base,
+            image_files.FileKind(image_files.CHECKPOINT, slot="model"),
+            layout=image_files.ImageModelLayout.diffusers,
+        )
+        note = image_files.diffusers_note(directory)
+        if note is not None and model.image is not None:
+            model = model.model_copy(
+                update={"image": model.image.model_copy(update={"engineNote": note})}
+            )
+        return model
 
     def _handle_custom_file_adapter(
         self,
@@ -1150,6 +1299,9 @@ class Scanner:
                     cached = None
             if (
                 cached is not None
+                # Row 67a: an entry from before image models were told
+                # apart is read once more.
+                and cached.kind is not None
                 and not _lacks_expert_bytes(cached)
                 and not _lacks_lazy_bytes(cached)
                 and not _lacks_speculation(cached)
@@ -1272,11 +1424,10 @@ class Scanner:
 
         found: list[LibraryModel] = list(cached_models)
         for entry, shards in candidates:
-            built = self._build_gguf_model(
-                Path(entry.path), root, shards, metadata_by_path[entry.path], projectors
-            )
+            metadata = metadata_by_path[entry.path]
+            built = self._build_gguf_model(Path(entry.path), root, shards, metadata, projectors)
             if built is not None:
-                found.append(built)
+                found.append(_gguf_item(built, metadata))
 
         # Drafts are paired on every scan, cached models included, because a
         # companion downloaded beside a model leaves the model's own file and

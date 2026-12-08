@@ -281,6 +281,11 @@ class GgufMetadata:
     has_markov_head: bool = False
     """The tensor table names `markov_w1.weight`: a DFlash file is DSpark."""
 
+    tensor_names: tuple[str, ...] | None = None
+    """Every tensor's name, when the table was read and the file carries no
+    tokenizer: what tells an image model, its VAE or text encoder, or a LoRA
+    from a language model (row 67a, `image_files`). None otherwise."""
+
     @property
     def architecture(self) -> str | None:
         value = self.kv.get("general.architecture")
@@ -734,6 +739,7 @@ class _TensorTable:
     has_markov_head: bool
     data_end: int
     last_tensor: str
+    names: tuple[str, ...] = ()
 
 
 def is_expert_tensor(name: str) -> bool:
@@ -757,8 +763,10 @@ def _read_tensor_table(reader: _Reader, count: int) -> _TensorTable:
     markov_head = False
     data_end = 0
     last_tensor = ""
+    names: list[str] = []
     for _ in range(min(count, _MAX_TENSORS)):
         name = reader.key()
+        names.append(name)
         classifier |= name.startswith("cls.")
         first_block |= name.startswith("blk.0.")
         markov_head |= name == "markov_w1.weight"
@@ -795,6 +803,7 @@ def _read_tensor_table(reader: _Reader, count: int) -> _TensorTable:
         markov_head,
         data_end,
         last_tensor,
+        tuple(names),
     )
 
 
@@ -851,6 +860,7 @@ def read_metadata_stream(
     nextn_blocks: frozenset[int] | None = None
     first_block: bool | None = None
     markov_head = False
+    tensor_names: tuple[str, ...] | None = None
     architecture = kv.get("general.architecture")
     non_causal = kv.get(f"{architecture}.attention.causal") is False
     if tensors or non_causal:
@@ -871,6 +881,8 @@ def read_metadata_stream(
         if tensors:
             tensor_bytes, expert_bytes, lazy_bytes = table.total, table.experts, table.lazy
             nextn_blocks, first_block = table.nextn_blocks, table.has_first_block
+            if "tokenizer.ggml.model" not in kv:
+                tensor_names = table.names
 
     return GgufMetadata(
         version=version,
@@ -886,6 +898,7 @@ def read_metadata_stream(
         nextn_blocks=nextn_blocks,
         has_first_block=first_block,
         has_markov_head=markov_head,
+        tensor_names=tensor_names,
     )
 
 

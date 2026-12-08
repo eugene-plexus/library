@@ -688,6 +688,59 @@ def compute(
     )
 
 
+#: Row 67a, the `image` fit model (stable-diffusion.cpp). **Estimates, not
+#: measurements**: the GPU measurement on the 5090 replaces them. A wrong one
+#: does not become an out-of-memory failure, because the agent starts the
+#: engine with `--max-vram` and the engine offloads what does not fit.
+#: Activations and the VAE decode for one image grow with its pixels: this
+#: many bytes per pixel per image (2 GiB for one 1024x1024 image).
+IMAGE_COMPUTE_BYTES_PER_PIXEL = 2048
+#: The engine's buffers and the driver context, per card.
+IMAGE_OVERHEAD_BYTES = GIB // 2
+IMAGE_DEFAULT_SIDE = 1024
+
+
+def compute_image(
+    *,
+    weights_bytes: int,
+    budget: MemoryBudget,
+    width: int | None = None,
+    height: int | None = None,
+    batch: int | None = None,
+) -> Fit:
+    """The `image` fit (row 67a): the diffusion weights and every companion
+    the model loads (`weights_bytes`), a compute term by width x height x
+    batch, and an overhead allowance, against the cards' memory. No
+    context: an image model has none."""
+    width = width or IMAGE_DEFAULT_SIDE
+    height = height or IMAGE_DEFAULT_SIDE
+    batch = batch or 1
+    compute_bytes = width * height * batch * IMAGE_COMPUTE_BYTES_PER_PIXEL
+    overhead = overhead_for(budget, IMAGE_OVERHEAD_BYTES)
+    required = weights_bytes + compute_bytes + overhead
+    verdict = _verdict(required, budget)
+    notes = [
+        f"the model's files, its VAE and text encoders included: {format_bytes(weights_bytes)}",
+        f"{format_bytes(compute_bytes)} to make {batch} image(s) of {width}x{height} "
+        "(an estimate until measured)",
+        f"a {format_bytes(overhead)} allowance for the engine's buffers (an estimate)",
+        "stable-diffusion.cpp is started with a memory budget and moves what does not fit "
+        "to system memory, so a low estimate is slower, not a failure",
+    ]
+    if budget.source == Source.override:
+        notes.append("scored against a caller-supplied budget, not this host's detected memory")
+    return Fit(
+        verdict=verdict,
+        model=FitModelKind.image,
+        requiredBytes=required,
+        weightsBytes=weights_bytes,
+        overheadBytes=compute_bytes + overhead,
+        basis=Basis.estimate,
+        budget=budget,
+        notes=notes,
+    )
+
+
 def _kv_term(
     shape: ModelShape, weights_bytes: int, context_length: int, kv_cache_type: KvCacheType
 ) -> tuple[int, Basis, list[str]]:

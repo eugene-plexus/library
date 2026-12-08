@@ -54,7 +54,10 @@ WHOLE_FILE_BYTES = HEAD_BYTES + BLOCK_COUNT * BLOCK_BYTES + TAIL_BYTES
 
 #: A file that only sits beside the model (a README, a licence) is not part of
 #: what the model is, and a copy of the model need not carry it.
-_IGNORED_ROLES = frozenset({ModelFileRole.other})
+#: An image model's VAE and text encoders are paired from beside it (row 67a)
+#: and change when a file is added to the folder: they are not what the model
+#: is, so they do not change its fingerprint.
+_IGNORED_ROLES = frozenset({ModelFileRole.other, ModelFileRole.vae, ModelFileRole.text_encoder})
 
 
 class FingerprintError(Exception):

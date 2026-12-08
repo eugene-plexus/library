@@ -162,6 +162,9 @@ async def _fit_question(request: Request, asked: FitQuestion) -> engine_fit.Ques
     return engine_fit.Question(
         budget=engine_fit.budget_of(asked, detected),
         context_length=asked.contextLength or config.guidance_context_length(),
+        width=asked.width,
+        height=asked.height,
+        batch=asked.batch,
     )
 
 
@@ -351,7 +354,16 @@ def _deletion_context(request: Request) -> dict[str, Any]:
     its files must be in."""
     manager = getattr(request.app.state, "download_manager", None)
     journal = getattr(request.app.state, "run_operations", None)
+    store: StateStore = request.app.state.state_store
+    owners = {m.id: m for m in store.list_models()}
     return {
+        # A file a saved profile names is kept (row 67a: an image model's
+        # slot choices and LoRAs).
+        "profiles": [
+            (owners[model_id], profile)
+            for model_id in owners
+            for profile in store.list_profiles(model_id)
+        ],
         "downloads": manager.records() if manager is not None else [],
         "operations": journal.list(pending_only=True) if journal is not None else [],
         # A file outside them is never planned or deleted (library#20).

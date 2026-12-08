@@ -282,7 +282,9 @@ def test_safetensors_without_a_config_is_not_a_model(models_dir: Path) -> None:
     result = Scanner().scan([models_dir])
 
     assert result.models == []
-    assert str(directory) in _skips(result, SkipReason.not_a_model)
+    # Row 67a: each loose file is read on its own (an image model, its part
+    # or a LoRA would be listed), so the skip names the file.
+    assert str(directory / "model.safetensors") in _skips(result, SkipReason.not_a_model)
 
 
 def test_an_adapter_directory_is_skipped(models_dir: Path) -> None:
