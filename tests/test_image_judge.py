@@ -132,15 +132,49 @@ def _budget(free_gib: float, total_gib: float, ram_gib: float = 64) -> MemoryBud
     [(512, FitVerdict.fits), (1024, FitVerdict.fits), (1536, FitVerdict.tight)],
 )
 def test_the_image_fit_grows_with_the_picture(side: int, verdict: FitVerdict) -> None:
-    """8 GiB of weights and parts on a 12 GiB card with 11 GiB free: 512 px
-    and 1024 px fit, 1536 px (4.5 GiB of compute) only once memory is freed."""
+    """4 GiB of weights and parts on a 14 GiB card with 10 GiB free: 512 px
+    and 1024 px fit, 1536 px (9 GiB of compute) only once memory is freed."""
     result = fit_mod.compute_image(
-        weights_bytes=8 * GIB, budget=_budget(11, 14), width=side, height=side
+        weights_bytes=4 * GIB, budget=_budget(10, 14), width=side, height=side
     )
     assert result.model is FitModelKind.image
     assert result.contextLength is None
     assert result.verdict is verdict
-    assert result.requiredBytes == 8 * GIB + side * side * 2048 + GIB // 2
+    assert result.requiredBytes == 4 * GIB + side * side * 4096 + GIB
+
+
+MIB = 2**20
+
+
+@pytest.mark.parametrize(
+    ("model", "file_bytes", "side", "peak_mib"),
+    [
+        # Row 67a-4 (specs#149): peak card memory over what was in use before
+        # the engine started, stable-diffusion.cpp master-1206-baf0da0, CUDA 12,
+        # RTX 5090, one picture. SD 1.5 at 1024 px decodes in tiles (3813 MiB,
+        # below its 768 px peak), so its 768 px point is the one that binds.
+        ("sd15", 2_132_696_762, 512, 3384),
+        ("sd15", 2_132_696_762, 768, 4421),
+        ("sd15", 2_132_696_762, 1024, 3813),
+        ("sdxl-turbo", 6_938_081_905, 512, 7368),
+        ("sdxl-turbo", 6_938_081_905, 768, 9615),
+        ("sdxl-turbo", 6_938_081_905, 1024, 11513),
+    ],
+)
+def test_the_image_fit_covers_every_peak_measured_on_the_5090(
+    model: str, file_bytes: int, side: int, peak_mib: int
+) -> None:
+    result = fit_mod.compute_image(
+        weights_bytes=file_bytes, budget=_budget(30, 32), width=side, height=side
+    )
+    assert result.requiredBytes >= peak_mib * MIB, (
+        f"{model} at {side} px peaked at {peak_mib} MiB; the fit says "
+        f"{result.requiredBytes / MIB:.0f} MiB"
+    )
+    # Covered, not padded past use: within 2.5 GiB of the measured peak. Not
+    # asked of SD 1.5 at 1024 px: tiled decoding is not modelled (#149).
+    if (model, side) != ("sd15", 1024):
+        assert result.requiredBytes - peak_mib * MIB < 2.5 * GIB
 
 
 def test_the_judge_answers_an_image_fit_without_context(tmp_path: Path) -> None:

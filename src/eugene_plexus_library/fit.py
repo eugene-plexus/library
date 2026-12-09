@@ -688,15 +688,29 @@ def compute(
     )
 
 
-#: Row 67a, the `image` fit model (stable-diffusion.cpp). **Estimates, not
-#: measurements**: the GPU measurement on the 5090 replaces them. A wrong one
-#: does not become an out-of-memory failure, because the agent starts the
-#: engine with `--max-vram` and the engine offloads what does not fit.
-#: Activations and the VAE decode for one image grow with its pixels: this
-#: many bytes per pixel per image (2 GiB for one 1024x1024 image).
-IMAGE_COMPUTE_BYTES_PER_PIXEL = 2048
+#: Row 67a, the `image` fit model (stable-diffusion.cpp):
+#:
+#:     required = files + IMAGE_OVERHEAD_BYTES per card
+#:                + width x height x batch x IMAGE_COMPUTE_BYTES_PER_PIXEL
+#:
+#: Row 67a-4 set the two constants from the first GPU run (specs#149: RTX
+#: 5090, CUDA 12 build master-1206-baf0da0, peak card memory over what was
+#: in use before the engine started, one picture). The peak less the files:
+#:
+#:     SD 1.5 fp16 (2,132,696,762 B): 512 px 1350 MiB, 768 px 2387 MiB
+#:     SDXL-turbo fp16 (6,938,081,905 B): 512 px 751 MiB, 768 px 2998 MiB,
+#:                                        1024 px 4896 MiB
+#:
+#: 1 GiB plus 4 KiB a pixel covers every one (2048, 3328 and 5120 MiB at
+#: 512, 768 and 1024 px); SDXL at 768 px (330 MiB to spare) and 1024 px
+#: (224 MiB) bind. SD 1.5 at 1024 px (3813 MiB peak) decodes in tiles and
+#: is over-counted; tiling is not modelled. Nor are LoRAs (library#28).
+#: Other families (Flux, SD 3) are unmeasured. A low figure is slower, not
+#: a failure: the agent starts the engine with `--max-vram` from it, and the
+#: engine keeps what does not fit in system memory.
+IMAGE_COMPUTE_BYTES_PER_PIXEL = 4096
 #: The engine's buffers and the driver context, per card.
-IMAGE_OVERHEAD_BYTES = GIB // 2
+IMAGE_OVERHEAD_BYTES = GIB
 IMAGE_DEFAULT_SIDE = 1024
 
 
@@ -722,8 +736,8 @@ def compute_image(
     notes = [
         f"the model's files, its VAE and text encoders included: {format_bytes(weights_bytes)}",
         f"{format_bytes(compute_bytes)} to make {batch} image(s) of {width}x{height} "
-        "(an estimate until measured)",
-        f"a {format_bytes(overhead)} allowance for the engine's buffers (an estimate)",
+        "(measured for SD 1.5 and SDXL; an estimate for other models)",
+        f"a {format_bytes(overhead)} allowance for the engine's buffers",
         "stable-diffusion.cpp is started with a memory budget and moves what does not fit "
         "to system memory, so a low estimate is slower, not a failure",
     ]
