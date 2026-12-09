@@ -859,7 +859,7 @@ async def plan(
                 kind=s.kind,
                 required=s.required,
                 anyOf=s.any_of or None,
-                bundled=s.bundled or None,
+                bundled=s.bundled,
                 offers=s.offers,
                 chosen=s.chosen,
                 need=s.need,
