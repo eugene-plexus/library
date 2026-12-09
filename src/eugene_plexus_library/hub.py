@@ -352,6 +352,9 @@ to it (measured 2026-10-09: `full=true&expand[]=gguf` answered `id` and
 (`siblings`), which `full` brought and no row used, is no longer fetched.
 """
 
+SMALL_RANGE_BYTES = 4 * 1024 * 1024
+"""A Range read below this is a header, cached like the JSON calls."""
+
 CONFIG_READ_LIMIT = 256 * 1024
 """The most of a folder's `config.json` the detail call reads (LS2).
 
@@ -542,8 +545,15 @@ class HubClient:
         descending: bool = True,
         limit: int = 25,
         cursor: str | None = None,
+        pipeline_tag: str | None = None,
+        tags: Sequence[str] = (),
     ) -> tuple[list[dict[str, Any]], str | None, float | None]:
         """`(results, next_cursor, cached_at_monotonic)`.
+
+        `pipeline_tag` asks for one task's repos (`text-to-image`, row
+        67a-2) and `tags` for repos carrying every tag (`lora`). The hub
+        takes one `pipeline_tag` per call: two in one call answer nothing
+        (measured 2026-12-08), so a caller wanting two tasks asks twice.
 
         Pagination is by opaque cursor because upstream's is: the next
         page arrives as a whole URL in a `Link: rel="next"` header with a
@@ -562,6 +572,9 @@ class HubClient:
             params.append(("author", author))
         if gguf_only:
             params.append(("filter", "gguf"))
+        params += [("filter", tag) for tag in tags if not (gguf_only and tag == "gguf")]
+        if pipeline_tag:
+            params.append(("pipeline_tag", pipeline_tag))
         if cursor:
             params.append(("cursor", cursor))
 
@@ -835,6 +848,14 @@ class HubClient:
         followed here (unlike the HEAD) because the *body* is the point.
         """
         self._require_enabled()
+        # A header read is small and asked again whenever a detail screen is
+        # redrawn (row 67a-2 reads an image repo's headers): cached like the
+        # JSON calls. A large range is a transfer, never cached.
+        key = f"range:{repo}@{revision}:{path}:{first}-{last}"
+        cacheable = last - first < SMALL_RANGE_BYTES
+        hit = self._cache.get(key) if cacheable else None
+        if hit is not None:
+            return bytes(hit[0])
         url = self.resolve_url(repo, revision=revision, path=path)
         headers = self._headers({"Range": f"bytes={first}-{last}"})
         try:
@@ -851,6 +872,8 @@ class HubClient:
                 f"Upstream ignored a Range request for {path!r} (status "
                 f"{response.status_code}); refusing to read the whole file.",
             )
+        if cacheable:
+            self._cache.put(key, response.content)
         return response.content
 
     async def read_small(

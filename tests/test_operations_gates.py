@@ -62,6 +62,7 @@ EXPECTED_ROUTES = {
     ("GET", "/v1/catalogue/starter"): MODELS,
     ("GET", "/v1/catalogue/model/card"): MODELS,
     ("GET", "/v1/catalogue/model/preflight"): MODELS,
+    ("POST", "/v1/catalogue/companions"): MODELS,
 }
 
 

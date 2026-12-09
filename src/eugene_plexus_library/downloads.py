@@ -464,6 +464,39 @@ def resolve_file(
     return candidate
 
 
+def written_name(repo_path: str, *, keep_folders: bool) -> str:
+    """The name a file of a download is written under, relative to the
+    destination: its repo path when the download keeps folders (row 67a-2),
+    else its name alone, as every download before did. `resolve_file` still
+    checks where either lands."""
+    if keep_folders:
+        return str(PurePosixPath(repo_path))
+    return PurePosixPath(repo_path).name
+
+
+def refuse_name_collisions(files: list[str], *, keep_folders: bool) -> None:
+    """Two files of one download that would land on one path, refused
+    before a byte moves and naming both (row 67a-2): a diffusers folder's
+    `unet/config.json` and `vae/config.json` would otherwise overwrite each
+    other. Compared as names are on Windows and macOS (case folded)."""
+    seen: dict[str, str] = {}
+    for repo_path in files:
+        key = written_name(repo_path, keep_folders=keep_folders).casefold()
+        first = seen.get(key)
+        if first is not None and first != repo_path:
+            hint = (
+                ""
+                if keep_folders
+                else " Download them with keepFolders, so each keeps its folder from the repo."
+            )
+            raise DownloadError(
+                f"{first} and {repo_path} would be written to the same file in one "
+                f"download. Nothing was written.{hint}",
+                code="NameCollision",
+            )
+        seen[key] = repo_path
+
+
 def _part_path(destination: Path) -> Path:
     return destination.with_name(destination.name + PART_SUFFIX)
 
@@ -892,10 +925,28 @@ class DownloadJob:
             )
         log.info("download %s: no library entry matched yet", self.record.id)
 
+    def save_profile(self) -> bool:
+        """Save the profile the download carries (row 67a-2) for the model it
+        became, once: a profile of that name already on the model is kept.
+        A failure is the record's message, never a failed download. True when
+        the record changed."""
+        spec = self.record.profile
+        if spec is None or not self.record.modelId:
+            return False
+        model_id = self.record.modelId
+        try:
+            if not any(p.name == spec.name for p in self._store.list_profiles(model_id)):
+                self._store.create_profile(model_id, spec)
+        except (ValueError, OSError) as exc:
+            self.record.message = f"Ready to run. The profile {spec.name!r} was not saved: {exc}"
+            log.warning("download %s: profile not saved (%s)", self.record.id, exc)
+        self.record.profile = None
+        return True
+
     def refresh_model_id(self) -> bool:
         """Reconnect a finished download after a later successful Library scan."""
         if self.record.modelId:
-            return False
+            return self.save_profile()
         weights = next(
             (f for f in self.record.files if f.role is ModelFileRole.weights),
             self.record.files[0] if self.record.files else None,
@@ -909,6 +960,7 @@ class DownloadJob:
             if found is not None:
                 self.record.modelId = found.id
                 self.record.message = "Ready to run"
+                self.save_profile()
                 return True
         return False
 
@@ -1057,6 +1109,8 @@ class DownloadManager:
                 f"{len(spec.files)} of them. Renaming one shard of a set breaks the set, "
                 "so the upstream names are kept.",
             )
+        # Row 67a-2: before the network, naming both files.
+        refuse_name_collisions(list(spec.files), keep_folders=bool(spec.keepFolders))
 
         # Before the network, not after: a name that cannot be written
         # should not cost a round trip to learn about, and a refusal
@@ -1080,7 +1134,11 @@ class DownloadManager:
         entries: list[DownloadFile] = []
         for index, repo_path in enumerate(spec.files):
             meta = metadata[repo_path]
-            name = spec.filename if spec.filename else PurePosixPath(repo_path).name
+            name = (
+                spec.filename
+                if spec.filename
+                else written_name(repo_path, keep_folders=bool(spec.keepFolders))
+            )
             entries.append(
                 DownloadFile(
                     path=repo_path,
@@ -1127,6 +1185,7 @@ class DownloadManager:
             attempts=0,
             startedAt=_now(),
             message=f"queued; {len(entries)} file(s) into {directory}",
+            profile=spec.profile,
         )
 
         job = DownloadJob(

@@ -76,13 +76,14 @@ OPERATIONS_ROUTES: dict[tuple[str, str], tuple[str, str]] = {
     ("GET", "/v1/catalogue/starter"): (MODELS, "read catalogue"),
     ("GET", "/v1/catalogue/model/card"): (MODELS, "read catalogue"),
     ("GET", "/v1/catalogue/model/preflight"): (MODELS, "read catalogue"),
+    ("POST", "/v1/catalogue/companions"): (MODELS, "read catalogue"),
 }
 
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 STATE_KEY = "ep_operation"
 CLAIMS_KEY = "ep_operations_claims"
 #: Review S3: what a power may do that is a question, not a change.
-NOT_RECORDED = frozenset({("POST", "/v1/catalogue/search")})
+NOT_RECORDED = frozenset({("POST", "/v1/catalogue/search"), ("POST", "/v1/catalogue/companions")})
 _TARGET_PARAMS = ("model_id", "download_id", "profile_id")
 
 

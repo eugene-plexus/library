@@ -12,7 +12,7 @@ from .._generated.models import (
 )
 from ..downloads import DownloadError, DownloadManager, OwnerOnly
 from ..hub import HubError
-from ..operations import MODELS, note_target, operation, operations_claims
+from ..operations import MODELS, note_target, operation, operations_claims, refuse_owner_fields
 from .run_operations import set_download_pause
 
 router = APIRouter(tags=["downloads"])
@@ -95,6 +95,10 @@ async def start_download(request: Request, spec: DownloadSpec) -> Download:
     """
     manager = _manager(request)
     note_target(request, spec.repo)
+    if spec.profile is not None:
+        # Row 67a-2: the profile a download saves later gets the checks a
+        # profile saved now gets (an operations token's limits).
+        refuse_owner_fields(request, spec.profile)
     try:
         return await manager.start(spec, restricted=operations_claims(request) is not None)
     except (DownloadError, HubError) as exc:

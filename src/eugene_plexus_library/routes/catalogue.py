@@ -21,12 +21,15 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from .. import catalogue as catalogue_mod
 from .. import catalogue_sources as sources_mod
+from .. import companions as companions_mod
 from .. import fit as fit_mod
-from .. import hardware, repo_ref
+from .. import hardware, image_catalogue, repo_ref
 from .. import preflight as preflight_mod
 from .. import starter as starter_mod
 from .._generated.models import (
     CatalogueCard,
+    CatalogueCompanionPlan,
+    CatalogueCompanionRequest,
     CatalogueModel,
     CataloguePreflight,
     CatalogueSearchPage,
@@ -39,6 +42,7 @@ from .._generated.models import (
     CatalogueSourceStatus,
     InterpretedAs,
     KvCacheType,
+    LibraryItemKind,
     MemoryBudget,
     ModelFormat,
     Problem,
@@ -254,7 +258,9 @@ async def search_catalogue_sources(
         if not sources_mod.enabled(source):
             status.problem = "switched off in the Library's settings (Where to find models)"
             continue
-        if cursors is not None and source.id not in cursors:
+        if cursors is not None and not any(
+            key == source.id or key.startswith(source.id + "#") for key in cursors
+        ):
             continue  # a later page: only the hubs that had more
         status.searched = True
         if source.kind is CatalogueSourceKind.engine_list:
@@ -296,38 +302,66 @@ async def search_catalogue_sources(
     # (the least-downloaded first; Hugging Face now refuses it with a 400).
     descending = CatalogueSortDirection(body.direction or "desc") is CatalogueSortDirection.desc
 
-    async def one_hub(source: CatalogueSource) -> tuple[list[Any], str | None, Any]:
+    # Row 67a-2: a task is one hub query per task label (the hub takes one
+    # `pipeline_tag` a call); each keeps its own continuation, keyed
+    # `<source>#<label>` in this library's cursor.
+    pipelines = catalogue_mod.pipelines_for(body.task)
+    tags = ["lora"] if body.kind is LibraryItemKind.lora else []
+    sort = body.sort or CatalogueSort.downloads
+
+    def key_of(source: CatalogueSource, pipeline: str | None) -> str:
+        return f"{source.id}#{pipeline}" if pipeline else source.id
+
+    queries = [
+        (source, status, pipeline)
+        for source, status in asked
+        for pipeline in pipelines
+        if cursors is None or key_of(source, pipeline) in cursors
+    ]
+
+    async def one_query(
+        source: CatalogueSource, pipeline: str | None
+    ) -> tuple[list[Any], str | None, Any]:
         return await hubs.client_for(source).search(
             query=body.q,
             author=body.author,
             gguf_only=body.format is ModelFormat.gguf,
-            sort=body.sort or CatalogueSort.downloads,
+            sort=sort,
             descending=descending,
             limit=body.limit or 25,
-            cursor=cursors.get(source.id) if cursors else None,
+            cursor=cursors.get(key_of(source, pipeline)) if cursors else None,
+            pipeline_tag=pipeline,
+            tags=tags,
         )
 
-    answers = await asyncio.gather(*(one_hub(s) for s, _ in asked), return_exceptions=True)
+    answers = await asyncio.gather(
+        *(one_query(s, p) for s, _, p in queries), return_exceptions=True
+    )
     more: dict[str, str] = {}
-    for (source, status), answer in zip(asked, answers, strict=True):
+    entries: dict[str, list[dict[str, Any]]] = {}
+    for (source, status, pipeline), answer in zip(queries, answers, strict=True):
         if isinstance(answer, HubError):
-            status.results = 0
             status.problem = str(answer)
             continue
         if isinstance(answer, BaseException):
             raise answer
         results, next_cursor, _cached_at = answer
+        entries.setdefault(source.id, []).extend(e for e in results if isinstance(e, dict))
+        if next_cursor:
+            more[key_of(source, pipeline)] = next_cursor
+    for source, status in asked:
+        merged = catalogue_mod.merge_search_rows(
+            entries.get(source.id, []), sort=sort, descending=descending
+        )
         rows = [
             catalogue_mod.build_search_result(entry, source=source.id, hub_source=source.id)
-            for entry in results
-            if isinstance(entry, dict)
+            for entry in merged
         ]
         if body.format is ModelFormat.safetensors:
             rows = [r for r in rows if ModelFormat.safetensors in (r.formats or [])]
         status.results = len(rows)
-        by_source[source.id] = rows
-        if next_cursor:
-            more[source.id] = next_cursor
+        if rows or source.id in entries:
+            by_source[source.id] = rows
 
     return CatalogueSearchPage(
         results=[row for s in sources for row in by_source.get(s.id, [])],
@@ -462,6 +496,7 @@ async def get_catalogue_model(
     read = await gather_limited(
         [_remote_config(client, repo, revision, path) for path in paths], limit=4
     )
+    headers = await image_headers(client, repo, revision, info, files)
     return catalogue_mod.build_model(
         info=info,
         files=files,
@@ -471,7 +506,36 @@ async def get_catalogue_model(
         context_length=contextLength or config.guidance_context_length(),
         kv_cache_type=kvCacheType,
         configs=dict(zip(paths, read, strict=True)),
+        headers=headers,
     )
+
+
+async def image_headers(
+    client: HubClient, repo: str, revision: str, info: Any, files: list[Any]
+) -> dict[str, safetensors.SafetensorsHeader | None]:
+    """An image repo's safetensors headers that decide each file's part (row
+    67a-2), read over Range: two small requests a file, at most
+    `image_catalogue.MAX_HEADER_READS`. A failed read costs that file its
+    tensors, never the answer: its folder and name decide."""
+    if catalogue_mod.image_task(info, files) is None:
+        return {}
+    paths = image_catalogue.header_paths(files, lora_repo=image_catalogue.is_lora_repo(info.tags))
+
+    async def one(path: str) -> safetensors.SafetensorsHeader | None:
+        try:
+            header, _ = await preflight_mod.read_safetensors_header(
+                client, repo=repo, revision=revision, path=path
+            )
+            return header
+        except HubError as exc:
+            log.info("catalogue %s: could not read the header of %s (%s)", repo, path, exc)
+            return None
+
+    read = await gather_limited([one(p) for p in paths], limit=4)
+    return {
+        path: value if isinstance(value, safetensors.SafetensorsHeader) else None
+        for path, value in zip(paths, read, strict=True)
+    }
 
 
 async def _remote_config(
@@ -488,6 +552,39 @@ async def _remote_config(
     except (HubError, safetensors.SafetensorsError) as exc:
         log.info("catalogue %s: could not read %s (%s)", repo, path, exc)
         return None
+
+
+@router.post("/v1/catalogue/companions", response_model=CatalogueCompanionPlan)
+async def plan_catalogue_companions(
+    request: Request, body: CatalogueCompanionRequest
+) -> CatalogueCompanionPlan:
+    """The parts one image-model candidate needs and where each can come
+    from, in the order: your Library, the model's repo, the publisher's
+    repo, a hub search; and the downloads one click starts (row 67a-2).
+
+    The engines' recipes ride in the body (the agent reads them from each
+    installed build), as the engines ride on search: the Library has no
+    list of its own.
+    """
+    client = _client(request, body.source)
+    config: ConfigStore = request.app.state.config_store
+    store: StateStore = request.app.state.state_store
+    budget = await _budget(request, vram=body.vramBytes, ram=body.ramBytes)
+    try:
+        return await companions_mod.plan(
+            client=client,
+            source=body.source,
+            store=store,
+            body=body,
+            budget=budget,
+            layout=config.download_layout(),
+        )
+    except companions_mod.CompanionProblem as exc:
+        raise _problem(
+            exc.status, "Not a candidate of this repo", str(exc), code="bad-files"
+        ) from exc
+    except HubError as exc:
+        raise _from_hub_error(exc) from exc
 
 
 @router.get("/v1/catalogue/starter", response_model=StarterSet)

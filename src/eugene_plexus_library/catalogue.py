@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from . import fit as fit_mod
-from . import quants
+from . import image_catalogue, quants
 from ._generated.models import (
     AlreadyOwned,
     Basis,
@@ -59,12 +59,14 @@ from ._generated.models import (
     FitVerdict,
     GateKind,
     KvCacheType,
+    LibraryItemKind,
     LibraryModel,
     MatchedOn,
     MemoryBudget,
     ModelFileRole,
     ModelFormat,
     ModelStatus,
+    ModelTask,
     QuantSource,
 )
 from .formats import gguf, safetensors
@@ -466,7 +468,12 @@ def candidate_facts(
 
 
 def search_facts(
-    repo: str, formats: list[ModelFormat], entry: dict, *, source: str | None = None
+    repo: str,
+    formats: list[ModelFormat],
+    entry: dict,
+    *,
+    source: str | None = None,
+    task: ModelTask | None = None,
 ) -> list[EligibilityCandidate]:
     """A search row's facts, one per format it appears to serve: guesses from
     its tags and the hub's repo-level GGUF block, so always approximate.
@@ -487,6 +494,7 @@ def search_facts(
                 EligibilityCandidate(
                     id=f"search:{where}:gguf",
                     format=fmt,
+                    task=task,
                     architecture=gguf_arch if isinstance(gguf_arch, str) else None,
                     approximate=True,
                 )
@@ -496,6 +504,7 @@ def search_facts(
                 EligibilityCandidate(
                     id=f"search:{where}:{fmt.value}",
                     format=fmt,
+                    task=task,
                     architecture=st_arch,
                     mlxQuantized="mlx" in tags or entry.get("library_name") == "mlx",
                     approximate=True,
@@ -626,11 +635,23 @@ def build_model(
     context_length: int,
     kv_cache_type: KvCacheType = KvCacheType.f16,
     configs: dict[str, safetensors.ModelConfig | None] | None = None,
+    headers: dict[str, safetensors.SafetensorsHeader | None] | None = None,
 ) -> CatalogueModel:
     """Assemble the detail response: candidates, guidance, warnings.
 
     `configs` are the safetensors folders' remote `config.json`s by path, as
-    the route read them (`config_paths`); a missing one is not known."""
+    the route read them (`config_paths`); a missing one is not known.
+    `headers` are an image repo's safetensors headers the route read
+    (`image_catalogue.header_paths`, row 67a-2)."""
+    if image_task(info, files) is ModelTask.image_generation:
+        return build_image_model(
+            info=info,
+            files=files,
+            revision=revision,
+            store=store,
+            budget=budget,
+            headers=headers or {},
+        )
     gguf_groups, projectors, drafts, gguf_other = _gguf_groups(files)
     st_groups, st_other = _safetensors_groups(files, repo=info.repo)
 
@@ -709,6 +730,9 @@ def build_model(
         likes=info.raw.get("likes"),
         trendingScore=info.raw.get("trendingScore"),
         license=info.license,
+        licenseName=image_catalogue.license_name(info),
+        licenseLink=image_catalogue.license_link(info),
+        baseModels=image_catalogue.base_models(info) or None,
         tags=info.tags,
         pipelineTag=info.raw.get("pipeline_tag"),
         libraryName=info.raw.get("library_name"),
@@ -756,6 +780,11 @@ def build_search_result(
     )
 
     license_tag = next((t.split(":", 1)[1] for t in tags if t.startswith("license:")), None)
+    task = image_catalogue.repo_task(entry.get("pipeline_tag"), entry.get("library_name"), tags)
+    if task is not None and not formats:
+        # A diffusers or single-file repo the tags do not label: its weights
+        # are safetensors.
+        formats = [ModelFormat.safetensors]
 
     return CatalogueSearchResult(
         repo=repo,
@@ -764,7 +793,9 @@ def build_search_result(
         source=source,
         hubSource=hub_source,
         formats=formats,
-        facts=search_facts(repo, formats, entry, source=source),
+        facts=search_facts(repo, formats, entry, source=source, task=task),
+        task=task,
+        kind=LibraryItemKind.lora if image_catalogue.is_lora_repo(tags) else None,
         gated=gated,
         private=bool(entry.get("private")),
         downloads=entry.get("downloads"),
@@ -893,3 +924,296 @@ def quant_notes(tier: str | None) -> list[str]:
         notes.append(described.guidance)
     notes.extend(quants.suffix_notes(tier))
     return notes
+
+
+# -- image repos (row 67a-2) ----------------------------------------------------
+
+
+def pipelines_for(task: ModelTask | None) -> tuple[str | None, ...]:
+    """The hub task labels one search by `task` asks for, one query each;
+    `(None,)` is one query with no task filter, as before."""
+    if task is ModelTask.image_generation:
+        return image_catalogue.IMAGE_PIPELINES
+    return (None,)
+
+
+_SORT_KEYS = {
+    "downloads": "downloads",
+    "likes": "likes",
+    "trending": "trendingScore",
+    "modified": "lastModified",
+    "created": "createdAt",
+}
+
+
+def merge_search_rows(rows: list[dict], *, sort: object, descending: bool) -> list[dict]:
+    """One hub's rows from several queries (one per task label), once each,
+    in the order the hub sorted each query by. A single query's rows keep
+    the hub's own order unchanged."""
+    seen: set[str] = set()
+    unique = []
+    for row in rows:
+        repo = str(row.get("id") or row.get("modelId") or "")
+        if repo in seen:
+            continue
+        seen.add(repo)
+        unique.append(row)
+    if len(unique) == len(rows) and not _from_several(rows):
+        return unique
+    field = _SORT_KEYS.get(getattr(sort, "value", str(sort)), "downloads")
+
+    def key(row: dict) -> tuple[int, object]:
+        value = row.get(field)
+        return (0, value) if value is not None else (1, 0)
+
+    present = [r for r in unique if r.get(field) is not None]
+    absent = [r for r in unique if r.get(field) is None]
+    present.sort(key=lambda r: r.get(field), reverse=descending)  # type: ignore[arg-type,return-value]
+    return present + absent
+
+
+def _from_several(rows: list[dict]) -> bool:
+    return len({r.get("pipeline_tag") for r in rows}) > 1
+
+
+def image_task(info: RepoInfo, files: list[FileMetadata]) -> ModelTask | None:
+    """`image_generation` when the hub labels the repo so, or its files hold
+    a diffusers folder."""
+    task = image_catalogue.repo_task(
+        info.raw.get("pipeline_tag"), info.raw.get("library_name"), info.tags
+    )
+    if task is None and image_catalogue.diffusers_roots(files):
+        return ModelTask.image_generation
+    return task
+
+
+def _diffusers_role(path: str, index: int) -> ModelFileRole:
+    parts = PurePosixPath(path).parts
+    folder = parts[-2].lower() if len(parts) > 1 else ""
+    name = _name(path)
+    if name.endswith(".safetensors"):
+        if folder in ("unet", "transformer"):
+            return ModelFileRole.weights if index == 0 else ModelFileRole.shard
+        if folder.startswith("vae"):
+            return ModelFileRole.vae
+        if folder.startswith("text_encoder"):
+            return ModelFileRole.text_encoder
+        return ModelFileRole.other
+    if name.endswith(".json"):
+        return ModelFileRole.config
+    if folder.startswith("tokenizer"):
+        return ModelFileRole.tokenizer
+    return ModelFileRole.other
+
+
+def _image_files(group: _Group, *, diffusers: bool) -> list[CatalogueFile]:
+    if not diffusers:
+        return [
+            _to_catalogue_file(f, ModelFileRole.weights if i == 0 else ModelFileRole.shard)
+            for i, f in enumerate(group.files)
+        ]
+    out = []
+    weights_seen = 0
+    for meta in group.files:
+        role = _diffusers_role(meta.path, weights_seen)
+        if role in (ModelFileRole.weights, ModelFileRole.shard):
+            weights_seen += 1
+        out.append(_to_catalogue_file(meta, role))
+    return out
+
+
+def _companion_file(placed: image_catalogue.Placed) -> CatalogueFile:
+    entry = _to_catalogue_file(placed.meta, image_catalogue.companion_role(placed))
+    return entry.model_copy(update={"slot": placed.slot})
+
+
+def _image_recommendation(
+    candidates: list[CatalogueCandidate], budget: MemoryBudget
+) -> CatalogueRecommendation | None:
+    """The largest image model that fits with room for one picture at the
+    default size. The parts it needs are added on the companion plan."""
+    fitting = [
+        c
+        for c in candidates
+        if c.kind is not LibraryItemKind.lora and c.fit and c.fit.verdict is FitVerdict.fits
+    ]
+    if not fitting:
+        return None
+    best = max(fitting, key=_sort_key)
+    assert best.fit is not None
+    side = fit_mod.IMAGE_DEFAULT_SIDE
+    return CatalogueRecommendation(
+        label=best.label,
+        reason=(
+            f"{best.label} is the largest option that fits in GPU memory with room for one "
+            f"{side}x{side} image: {fit_mod.format_bytes(best.sizeBytes)} of weights, "
+            f"{fit_mod.format_bytes(best.fit.requiredBytes)} in total against "
+            f"{fit_mod.format_bytes(budget.vramFreeBytes)} free. Its VAE and text encoders "
+            "add to that; the parts list says how much."
+        ),
+    )
+
+
+def build_image_model(
+    *,
+    info: RepoInfo,
+    files: list[FileMetadata],
+    revision: str,
+    store: StateStore,
+    budget: MemoryBudget,
+    headers: dict[str, safetensors.SafetensorsHeader | None],
+) -> CatalogueModel:
+    """An image repo's detail (row 67a-2): diffusion candidates, one per quant;
+    a diffusers folder as one candidate that keeps its folders; a LoRA each;
+    and the VAEs and text encoders as `companions`."""
+    lora_repo = image_catalogue.is_lora_repo(info.tags)
+    placed = image_catalogue.place(files, headers=headers, lora_repo=lora_repo)
+    parameters = info.parameters
+    gguf_models = [p.meta for p in placed.models if _name(p.meta.path).endswith(".gguf")]
+    gguf_groups, _projectors, _drafts, gguf_other = _gguf_groups(gguf_models)
+
+    groups: list[tuple[_Group, bool, LibraryItemKind | None]] = [
+        (g, False, None) for g in gguf_groups
+    ]
+    shards: dict[str, _Group] = {}
+    for item in placed.models:
+        if _name(item.meta.path).endswith(".gguf"):
+            continue
+        path = PurePosixPath(item.meta.path)
+        shard = safetensors.shard_position(path)  # type: ignore[arg-type]
+        if shard is not None:
+            key = f"{path.parent}/{shard[0]}"
+            group = shards.get(key)
+            if group is None:
+                group = shards[key] = _Group(
+                    label=shard[0], format=ModelFormat.safetensors, shard_total=shard[2]
+                )
+                groups.append((group, False, None))
+            group.files.append(item.meta)
+            continue
+        groups.append(
+            (
+                _Group(label=path.stem, format=ModelFormat.safetensors, files=[item.meta]),
+                False,
+                None,
+            )
+        )
+    for root, members in placed.diffusers:
+        label = PurePosixPath(root).name if root else info.name
+        groups.append(
+            (_Group(label=label, format=ModelFormat.safetensors, files=members), True, None)
+        )
+    for item in placed.loras:
+        path = PurePosixPath(item.meta.path)
+        groups.append(
+            (
+                _Group(
+                    label=path.stem,
+                    format=image_catalogue.candidate_format(item.meta.path),
+                    files=[item.meta],
+                ),
+                False,
+                LibraryItemKind.lora,
+            )
+        )
+
+    arch = _gguf_architecture(info)
+    candidates: list[CatalogueCandidate] = []
+    for group, diffusers, kind in groups:
+        group.files.sort(key=lambda m: (diffusers and _name(m.path) != "model_index.json", m.path))
+        lora = kind is LibraryItemKind.lora
+        is_gguf = group.format is ModelFormat.gguf
+        first = PurePosixPath(group.files[0].path).name if group.files else None
+        candidates.append(
+            CatalogueCandidate(
+                label=group.label,
+                format=group.format,
+                kind=kind,
+                task=None if lora else ModelTask.image_generation,
+                keepFolders=diffusers or None,
+                files=_image_files(group, diffusers=diffusers),
+                sizeBytes=group.size,
+                quantization=group.quant if is_gguf else None,
+                quantSource=QuantSource.filename if is_gguf and group.quant else None,
+                bitsPerWeight=(
+                    fit_mod.bits_per_weight(group.size, parameters) if is_gguf else None
+                ),
+                fit=None
+                if lora
+                else fit_mod.compute_image(weights_bytes=group.size, budget=budget),
+                alreadyOwned=_owned(group, store),
+                gated=info.gated is not GateKind.open,
+                facts=None
+                if lora
+                else EligibilityCandidate(
+                    id=f"catalogue:{info.repo}:{group.label}",
+                    format=group.format,
+                    task=ModelTask.image_generation,
+                    architecture=arch if is_gguf else None,
+                    quantization=gguf.quant_from_filename(first) if is_gguf and first else None,
+                    file=first if not diffusers else None,
+                    sizeBytes=group.size,
+                ),
+            )
+        )
+    candidates.sort(key=lambda c: (c.kind is LibraryItemKind.lora, *_sort_key(c)))
+
+    warnings: list[str] = []
+    if info.gated is GateKind.manual:
+        warnings.append(
+            "This model is gated and needs manual approval from its publisher, which can "
+            "take days. The download will fail until access is granted and this hub has a "
+            "token (the Library's settings, Where to find models)."
+        )
+    elif info.gated is GateKind.auto:
+        warnings.append(
+            "This model is gated. Accept its licence on the model's own page and give this "
+            "hub a token in the Library's settings (Where to find models); the download "
+            "will fail until both are done."
+        )
+    for root, members in placed.diffusers:
+        if not any(
+            m.path.lower().endswith("unet/diffusion_pytorch_model.safetensors") for m in members
+        ):
+            warnings.append(
+                f"The diffusers folder {root or info.name!r} has no unet/: stable-diffusion.cpp "
+                "does not load it as one model. Use a single-file or GGUF version."
+            )
+            break
+
+    formats = sorted({c.format for c in candidates}, key=lambda f: f.value)
+    other = [*placed.other, *gguf_other]
+    return CatalogueModel(
+        repo=info.repo,
+        owner=info.owner,
+        name=info.name,
+        revision=revision,
+        resolvedCommit=info.sha,
+        gated=info.gated,
+        private=bool(info.raw.get("private")),
+        downloads=info.raw.get("downloads"),
+        likes=info.raw.get("likes"),
+        trendingScore=info.raw.get("trendingScore"),
+        license=info.license,
+        licenseName=image_catalogue.license_name(info),
+        licenseLink=image_catalogue.license_link(info),
+        tags=info.tags,
+        pipelineTag=info.raw.get("pipeline_tag"),
+        task=ModelTask.image_generation,
+        kind=LibraryItemKind.lora if lora_repo else None,
+        baseModels=image_catalogue.base_models(info) or None,
+        companions=[_companion_file(p) for p in placed.companions],
+        libraryName=info.raw.get("library_name"),
+        createdAt=info.raw.get("createdAt"),
+        lastModified=info.raw.get("lastModified"),
+        formats=formats,
+        parameters=parameters,
+        architecture=info.architecture,
+        candidates=candidates,
+        projectors=[],
+        draftFiles=[],
+        otherFiles=[_to_catalogue_file(f, ModelFileRole.other) for f in other],
+        totalSizeBytes=sum(f.size for f in files),
+        recommended=_image_recommendation(candidates, budget),
+        warnings=warnings,
+    )

@@ -710,3 +710,44 @@ def test_normal_profile_path_flag_still_allowed_and_owner_still_allowed(
     assert ok_owner.status_code == 202, ok_owner.text
     assert _finished(client, ok_owner.json()["id"], owner)["state"] == "done"
     assert (trusted_tok / "vocab.json").read_bytes() == b"{}"
+
+
+def test_models_cannot_reach_a_model_folder_through_kept_folders(
+    library: tuple[TestClient, Path, Hub], install: FakeInstall
+) -> None:
+    """Row 67a-2: a folder download writes each file at its repo path, and
+    that path is checked like any other destination."""
+    client, models, fake = library
+    # The fake hub serves a file by its last path part.
+    fake.files["trusted/extra.py"] = EVIL
+    fake.files["extra.py"] = EVIL
+    dana = _bearer(_operations(install, MODELS))
+    spec = {
+        "repo": "evil/repo",
+        "files": ["trusted/extra.py"],
+        "subdirectory": "org",
+        "keepFolders": True,
+    }
+    refused = client.post("/v1/downloads", json=spec, headers=dana)
+    assert refused.status_code == 403, refused.text
+    assert str(models / "org" / "trusted") in refused.json()["detail"]["detail"]
+    assert not (models / "org" / "trusted" / "extra.py").exists()
+
+
+def test_models_cannot_save_an_owner_profile_with_a_download(
+    library: tuple[TestClient, Path, Hub], install: FakeInstall, tmp_path: Path
+) -> None:
+    """Row 67a-2: the profile a download saves (its Library parts) is held
+    to the profile route's rules: no part outside the Library's folders, no
+    environment."""
+    client, _, _ = library
+    dana = _bearer(_operations(install, MODELS))
+    outside = tmp_path / "outside" / "ae.safetensors"
+    for profile in (
+        {"name": "Library parts", "engine": "sd_cpp", "slots": {"vae": str(outside)}},
+        {"name": "Library parts", "engine": "sd_cpp", "env": {"A": "1"}},
+    ):
+        spec = {"repo": "org/more", "files": ["b.gguf"], "subdirectory": "new", "profile": profile}
+        refused = client.post("/v1/downloads", json=spec, headers=dana)
+        assert refused.status_code == 403, (profile, refused.text)
+    assert client.get("/v1/downloads", headers=dana).json()["downloads"] == []
