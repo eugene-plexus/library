@@ -1123,6 +1123,16 @@ class DownloadManager:
                 name=spec.filename,
                 read_only=self._read_only_roots(),
             )
+        elif spec.keepFolders:
+            # Row 67a-2: a kept folder path joins the destination like a
+            # chosen name does, so it is checked before the network too.
+            for repo_path in spec.files:
+                resolve_file(
+                    directory=directory,
+                    root=root,
+                    name=written_name(repo_path, keep_folders=True),
+                    read_only=self._read_only_roots(),
+                )
 
         revision = spec.revision or "main"
         # The hub, resolved once and recorded, so a resume asks the same one

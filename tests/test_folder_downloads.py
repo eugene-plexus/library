@@ -156,7 +156,8 @@ async def test_keep_folders_never_leaves_the_destination(tmp_path: Path) -> None
                     root=None,
                 ).model_copy(update={"files": ["../../../escape.json"]})
             )
-        assert refused.value.code in ("PathTraversal", "FileNotInRepo")
+        # Refused for where it would land, before the hub is asked.
+        assert refused.value.code == "PathTraversal"
     finally:
         await manager.shutdown()
 
