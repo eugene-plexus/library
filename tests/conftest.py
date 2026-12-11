@@ -232,6 +232,42 @@ def qwen_like_kv(
     }
 
 
+def gguf_tensor(name: str, shape: list[int], offset: int) -> bytes:
+    """One tensor-table entry: name, dimensions, F32, offset."""
+    raw = name.encode("utf-8")
+    entry = struct.pack("<Q", len(raw)) + raw + struct.pack("<I", len(shape))
+    entry += b"".join(struct.pack("<Q", d) for d in shape)
+    return entry + struct.pack("<I", 0) + struct.pack("<Q", offset)
+
+
+def llama_kv(*, blocks: int, width: int, name: str) -> dict[str, object]:
+    kv = qwen_like_kv(name=name)
+    kv["llama.block_count"] = blocks
+    kv["llama.embedding_length"] = width
+    return kv
+
+
+def write_gguf_adapter(path: Path, *, blocks: int, width: int, rank: int, base: str) -> Path:
+    """A llama.cpp LoRA as `convert_lora_to_gguf.py` writes one: the base's
+    hyperparameters, `general.type` `adapter`, and `lora_a`/`lora_b` pairs."""
+    kv: dict[str, object] = {
+        "general.architecture": "llama",
+        "general.type": "adapter",
+        "adapter.type": "lora",
+        "general.base_model.count": 1,
+        "general.base_model.0.name": base,
+        "adapter.lora.alpha": 16.0,
+        "llama.block_count": blocks,
+        "llama.embedding_length": width,
+        "tokenizer.ggml.model": "llama",
+    }
+    a_bytes = width * rank * 4
+    table = gguf_tensor("blk.0.attn_q.weight.lora_a", [width, rank], 0)
+    table += gguf_tensor("blk.0.attn_q.weight.lora_b", [rank, width], a_bytes)
+    write_gguf(path, kv, tensor_count=2, payload=table)
+    return pad_gguf(path, 2 * a_bytes)
+
+
 def projector_kv(*, name: str = "Test 7B") -> dict[str, Any]:
     """A vision projector: `general.type: mmproj`, `clip` architecture,
     and the same `general.name` as the model it belongs to — which is

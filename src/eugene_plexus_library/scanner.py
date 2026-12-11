@@ -55,7 +55,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import image_files, prepared
+from . import adapters, image_files, prepared
 from ._generated.models import (
     DraftFile,
     DraftKind,
@@ -70,6 +70,7 @@ from ._generated.models import (
     ModelFileRole,
     ModelFormat,
     ModelStatus,
+    ModelTask,
     OllamaDetail,
     RecommendedSampling,
     SafetensorsDetail,
@@ -322,7 +323,10 @@ def _gguf_item(model: LibraryModel, metadata: gguf.GgufMetadata) -> LibraryModel
     if model.status is not ModelStatus.present:
         return model
     found = image_files.classify_gguf(
-        kv=metadata.kv, tensor_names=metadata.tensor_names, general_type=metadata.general_type
+        kv=metadata.kv,
+        tensor_names=metadata.tensor_names,
+        general_type=metadata.general_type,
+        lora_rank=metadata.lora_rank,
     )
     item = image_files.as_item(model, found)
     return item if item is not None else model.model_copy(update={"kind": LibraryItemKind.model})
@@ -398,6 +402,8 @@ class Scanner:
         result.models = prepared.link_sources(result.models)
         # Row 67a: an image model's VAE and text encoders, from beside it.
         result.models = image_files.pair_companions(result.models)
+        # Row 61: each language model's adapter, with the models it applies to.
+        result.models = adapters.match_bases(result.models)
         return result
 
     def _scan_root(
@@ -841,13 +847,15 @@ class Scanner:
 
         st_adapter = adapter or self._registry.require(ModelFormat.safetensors)
         if st_adapter.classify_adapter(directory, names):
-            result.skipped.append(
-                SkippedPath(
-                    path=str(directory),
-                    reason=SkipReason.adapter,
-                    detail="adapter_config.json with no base weights — a LoRA, not a model",
-                )
-            )
+            # Row 61: a LoRA adapter folder is an item of kind `lora`, listed
+            # under the model it applies to, never a model itself.
+            item = self._safetensors_adapter(directory, root, entries, weight_names)
+            if item.id not in seen:
+                seen.add(item.id)
+                result.models.append(item)
+                self.counters.models_found += 1
+            result.files_scanned += len(weight_names)
+            self.counters.files_scanned += len(weight_names)
             return True
 
         if safetensors.CONFIG_NAME not in names:
@@ -884,6 +892,84 @@ class Scanner:
         result.files_scanned += len(weight_names)
         self.counters.files_scanned += len(weight_names)
         return True
+
+    def _safetensors_adapter(
+        self,
+        directory: Path,
+        root: Path,
+        entries: list[os.DirEntry[str]],
+        weight_names: list[str],
+    ) -> LibraryModel:
+        """A PEFT adapter folder (`adapter_config.json` and its weights) as
+        a `lora` item (row 61): its base as the config names it, its rank
+        from the config's `r` or its tensors, its task from the config's
+        `task_type` or its tensors."""
+        primary_name = (
+            safetensors.ADAPTER_WEIGHTS_NAME
+            if safetensors.ADAPTER_WEIGHTS_NAME in weight_names
+            else weight_names[0]
+        )
+        primary = directory / primary_name
+        self.counters.current_path = str(primary)
+        try:
+            primary_stat = primary.stat()
+        except OSError as exc:
+            return self._unreadable(directory, root, ModelFormat.safetensors, str(exc))
+        cached = self._cache_lookup(cache_key(primary, primary_stat))
+        if cached is not None:
+            return cached
+        try:
+            header = safetensors.read_header(primary)
+        except (OSError, safetensors.SafetensorsError) as exc:
+            return self._unreadable(directory, root, ModelFormat.safetensors, str(exc))
+        config = safetensors.read_adapter_config(directory)
+        found = image_files.classify(
+            sorted(header.elements), shapes=header.shapes, metadata=header.metadata
+        )
+        task_type = config.get("task_type")
+        if isinstance(task_type, str) and task_type.strip():
+            task: ModelTask | None = ModelTask.text
+        elif found.kind == image_files.LORA:
+            task = found.lora_task
+        else:
+            task = None
+        rank = config.get("r")
+        if not isinstance(rank, int) or isinstance(rank, bool) or rank < 1:
+            rank = found.rank
+        base_name = config.get("base_model_name_or_path")
+        if not isinstance(base_name, str) or not base_name.strip():
+            base_name = None
+        is_lora = found.kind == image_files.LORA
+        found = image_files.FileKind(
+            image_files.LORA,
+            family=found.family if is_lora else None,
+            family_source=found.family_source if is_lora else None,
+            lora_task=task,
+            base_model=base_name.strip() if base_name else None,
+            rank=rank,
+        )
+        files = self._safetensors_files(entries, primary_name)
+        base = LibraryModel(
+            id=model_id(directory),
+            path=str(directory),
+            root=str(root),
+            format=ModelFormat.safetensors,
+            name=safetensors.hf_model_name(directory) or display_name(directory),
+            status=ModelStatus.present,
+            sizeBytes=sum(f.sizeBytes or 0 for f in files),
+            fileCount=len(files),
+            parameters=header.parameters or None,
+            capabilities=ModelCapabilities(chat=False),
+            files=files,
+            safetensors=SafetensorsDetail(
+                dtype=header.dominant_dtype,
+                shardCount=1,
+                repoId=safetensors.hf_repo_id(directory),
+                configPath=str(directory / safetensors.ADAPTER_CONFIG_NAME),
+            ),
+            modifiedAt=_timestamp(primary_stat),
+        )
+        return image_files.as_lora(base, found)
 
     def _build_safetensors_model(
         self,

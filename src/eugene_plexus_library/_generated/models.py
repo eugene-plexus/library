@@ -644,6 +644,38 @@ class LoraStackEntry(BaseModel):
     )
 
 
+class AdapterEntry(BaseModel):
+    """
+    One LoRA adapter a language model's runtime holds beside its base
+    (row 61). Unlike an image model's LoRA stack (`LoraStackEntry`),
+    an adapter is not applied to every request: the engine loads it
+    and applies it only to a request for `<model alias>:<name>`. A
+    request for the model's own alias gets the base model alone. The
+    same shape on a profile (`ModelProfileSpec.adapters`) and a
+    runtime (`RuntimeSpec.adapters`), so composing one into the other
+    is a copy.
+
+    """
+
+    name: str = Field(
+        ...,
+        description="What a client adds to the model's alias to ask for this\nadapter: `<alias>:<name>` on `GET /v1/models`. Unique within\none profile or runtime. No `:` or `/`, so the joined id reads\none way.\n",
+        max_length=64,
+        min_length=1,
+        pattern='^[A-Za-z0-9][A-Za-z0-9._-]*$',
+    )
+    path: str = Field(
+        ...,
+        description='The adapter, as the library spells it (`LibraryModel.path` of\nan item whose `kind` is `lora` and whose `lora.task` is\n`text`): a GGUF adapter file for llama.cpp, an adapter folder\n(`adapter_config.json`) for vLLM. A node resolves it to its\nown spelling at every spawn.\n',
+        min_length=1,
+    )
+    rank: int | None = Field(
+        None,
+        description="The adapter's rank, as the library read it\n(`LoraDetail.rank`). vLLM must be told the largest rank it\nwill load (`--max-lora-rank`); llama.cpp reads it from the\nfile and ignores this.\n",
+        ge=1,
+    )
+
+
 class MlxQuantizationRule(StrEnum):
     """
     The one marker the library reads that decides an engine: a
@@ -2352,9 +2384,15 @@ class LibraryItemKind(StrEnum):
     * `lora` — a LoRA (low-rank adapter): weights applied on top of a
       base model, never run alone (`LoraDetail`). An image model's
       LoRAs are applied from a profile's stack
-      (`ModelProfileSpec.loras`). The same kind is meant for a language
-      model's adapters (row 61): a GGUF with `general.type` `adapter`
-      and a safetensors adapter folder, listed under their base.
+      (`ModelProfileSpec.loras`). A language model's adapters (row 61)
+      are this kind too, with `lora.task` `text`: a GGUF with
+      `general.type` `adapter`, and a safetensors adapter folder
+      (`adapter_config.json` and its weights, no base weights). They
+      are held beside their base by a profile's `adapters`, and
+      `lora.baseModelIds` names the Library models they apply to.
+      The task decides which list offers a LoRA: a `text` one is never
+      offered to an image model's stack, an `image_generation` one
+      never to a language model's adapters.
     * `component` — one part of an image model that is not a model by
       itself: a single-file VAE or text encoder (`ComponentDetail`).
       It fills a slot of an image model (`ImageSlotFiles`). A text
@@ -2454,8 +2492,9 @@ class LoraFamilySource(StrEnum):
 
 class LoraDetail(BaseModel):
     """
-    A LoRA's facts (row 67a), on an item whose `kind` is `lora`. Written
-    to serve a language model's adapters too (row 61).
+    A LoRA's facts (row 67a), on an item whose `kind` is `lora`. A
+    language model's adapter (row 61) has `task` `text` and
+    `baseModelIds`.
 
     """
 
@@ -2470,10 +2509,16 @@ class LoraDetail(BaseModel):
     familySource: LoraFamilySource | None = None
     baseModel: str | None = Field(
         None,
-        description="The base model's name as the file's metadata gives it, when it gives one.",
+        description="The base model's name as the file's metadata gives it, when it\ngives one (`general.base_model.0.name` in a GGUF,\n`base_model_name_or_path` in `adapter_config.json`).\n",
     )
     rank: int | None = Field(
-        None, description="The adapter's rank, from its tensor shapes.", ge=1
+        None,
+        description="The adapter's rank, from its tensor shapes, or `r` in\n`adapter_config.json`.\n",
+        ge=1,
+    )
+    baseModelIds: list[str] | None = Field(
+        None,
+        description='Row 61, a language model\'s adapter only: the `id` of every\nLibrary model it applies to, found at each scan. A Library\nmodel is a base when it is a `model` whose `task` is `text`\nand either\n* the adapter is a GGUF and the model is a GGUF with the same\n  `general.architecture`, `<arch>.block_count` and\n  `<arch>.embedding_length`: the shape llama.cpp checks when it\n  loads an adapter, so every quant of one base matches; or\n* its `name`, `displayName` or `safetensors.repoId` is the\n  base the adapter\'s metadata names (the last part of the\n  name, case-folded).\n\nEmpty: "base not in your Library". Saving a profile refuses an\nadapter, naming both, when the adapter is known not to fit the\nprofile\'s model: a GGUF adapter whose shape differs from a GGUF\nmodel\'s, or a list that is not empty and leaves the model out.\nOtherwise the profile may hold it, and the engine decides when\nit loads.\n',
     )
 
 
@@ -2787,10 +2832,10 @@ class SkipReason(StrEnum):
       model named as a draft.
     * `shard_member` — part 2..N of a split model, accounted for on
       the entry that owns part 1.
-    * `adapter` — a LoRA or similar (`adapter_config.json` plus
-      `adapter_model.safetensors`, and no base weights). Not
-      modelled yet; `--lora` in `extraArgs` covers anyone who needs
-      it now.
+    * `adapter` — an adapter folder a custom format reader claims
+      and cannot list. Since row 61 a safetensors adapter folder
+      (`adapter_config.json` plus `adapter_model.safetensors`, and
+      no base weights) is an item of kind `lora`, not skipped.
     * `older_revision` — a HuggingFace cache snapshot that is not
       the one `refs/main` names. Those caches keep one directory per
       revision, so without this a single model appears once per
@@ -4227,6 +4272,7 @@ class ModelProfile(BaseModel):
     env: dict[str, str] | None = None
     slots: dict[str, ImageSlotFiles1] | None = None
     loras: list[LoraStackEntry] | None = None
+    adapters: list[AdapterEntry] | None = None
     notes: str | None = None
     builtBy: ProfileBuiltBy | None = Field(
         None,
@@ -4984,7 +5030,7 @@ class ModelProfileSpec(BaseModel):
     )
     extraArgs: list[str] | None = Field(
         None,
-        description='Verbatim extra arguments, for the long tail a curated\nsurface always misses. `--lora` lives here, which is why\nadapters are not modelled as their own thing yet.\n',
+        description="Verbatim extra arguments, for the long tail a curated\nsurface always misses. A language model's LoRA adapters have\ntheir own field since row 61 (`adapters`).\n",
     )
     env: dict[str, str] | None = Field(
         None,
@@ -4997,6 +5043,10 @@ class ModelProfileSpec(BaseModel):
     loras: list[LoraStackEntry] | None = Field(
         None,
         description='For an image model (row 67a): the LoRAs applied to every image\nthis profile makes, in order, each with its weight. Any length.\nCopied onto `RuntimeSpec.loras` verbatim.\n',
+    )
+    adapters: list[AdapterEntry] | None = Field(
+        None,
+        description='For a language model on llama.cpp or vLLM (row 61): "Also load\nthese adapters". Each is loaded beside the base and applied\nonly to a request for `<alias>:<name>`. Copied onto\n`RuntimeSpec.adapters` verbatim.\n\nChecked when saved, and refused naming the adapter and the\nmodel: an item that is not a `lora` with `lora.task` `text`;\none whose base is known to be another model\n(`LoraDetail.baseModelIds`); the wrong format for the engine\n(llama.cpp loads a GGUF adapter, vLLM an adapter folder); an\nengine that loads no adapters; two with one name.\n',
     )
     notes: str | None = Field(
         None,

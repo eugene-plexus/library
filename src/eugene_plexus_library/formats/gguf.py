@@ -286,6 +286,11 @@ class GgufMetadata:
     tokenizer: what tells an image model, its VAE or text encoder, or a LoRA
     from a language model (row 67a, `image_files`). None otherwise."""
 
+    lora_rank: int | None = None
+    """Row 61: a llama.cpp adapter's rank, from its first `*.lora_a`
+    tensor's shape (`[n_in, rank]`, or `[n_in, rank, n_expert]` for an
+    expert's). None when the table was not read or names no such tensor."""
+
     @property
     def architecture(self) -> str | None:
         value = self.kv.get("general.architecture")
@@ -740,6 +745,7 @@ class _TensorTable:
     data_end: int
     last_tensor: str
     names: tuple[str, ...] = ()
+    lora_rank: int | None = None
 
 
 def is_expert_tensor(name: str) -> bool:
@@ -764,6 +770,7 @@ def _read_tensor_table(reader: _Reader, count: int) -> _TensorTable:
     data_end = 0
     last_tensor = ""
     names: list[str] = []
+    lora_rank: int | None = None
     for _ in range(min(count, _MAX_TENSORS)):
         name = reader.key()
         names.append(name)
@@ -777,8 +784,12 @@ def _read_tensor_table(reader: _Reader, count: int) -> _TensorTable:
         if dims < 1 or dims > _MAX_DIMS:
             raise reader._fail(f"implausible dimension count {dims} for tensor {name!r}")
         elements = 1
+        shape: list[int] = []
         for _ in range(dims):
-            elements *= int(reader.scalar(T_UINT64))
+            shape.append(int(reader.scalar(T_UINT64)))
+            elements *= shape[-1]
+        if lora_rank is None and name.endswith(".lora_a") and len(shape) >= 2 and shape[1] > 0:
+            lora_rank = shape[1]
         ggml_type = int(reader.scalar(T_UINT32))
         offset = int(reader.scalar(T_UINT64))
         size = GGML_TYPE_SIZES.get(ggml_type)
@@ -804,6 +815,7 @@ def _read_tensor_table(reader: _Reader, count: int) -> _TensorTable:
         data_end,
         last_tensor,
         tuple(names),
+        lora_rank,
     )
 
 
@@ -861,6 +873,7 @@ def read_metadata_stream(
     first_block: bool | None = None
     markov_head = False
     tensor_names: tuple[str, ...] | None = None
+    lora_rank: int | None = None
     architecture = kv.get("general.architecture")
     non_causal = kv.get(f"{architecture}.attention.causal") is False
     if tensors or non_causal:
@@ -881,6 +894,7 @@ def read_metadata_stream(
         if tensors:
             tensor_bytes, expert_bytes, lazy_bytes = table.total, table.experts, table.lazy
             nextn_blocks, first_block = table.nextn_blocks, table.has_first_block
+            lora_rank = table.lora_rank
             if "tokenizer.ggml.model" not in kv:
                 tensor_names = table.names
 
@@ -899,6 +913,7 @@ def read_metadata_stream(
         has_first_block=first_block,
         has_markov_head=markov_head,
         tensor_names=tensor_names,
+        lora_rank=lora_rank,
     )
 
 

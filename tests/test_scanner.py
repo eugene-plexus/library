@@ -9,9 +9,11 @@ from pathlib import Path
 import pytest
 
 from eugene_plexus_library._generated.models import (
+    LibraryItemKind,
     ModelFileRole,
     ModelFormat,
     ModelStatus,
+    ModelTask,
     SkipReason,
 )
 from eugene_plexus_library._generated.models import Status1 as ScanRootStatus
@@ -20,10 +22,12 @@ from eugene_plexus_library.scanner import Scanner, cache_key
 
 from .conftest import (
     embedding_kv,
+    llama_kv,
     make_symlink,
     projector_kv,
     qwen_like_kv,
     write_gguf,
+    write_gguf_adapter,
     write_hf_model,
     write_safetensors,
 )
@@ -287,15 +291,116 @@ def test_safetensors_without_a_config_is_not_a_model(models_dir: Path) -> None:
     assert str(directory / "model.safetensors") in _skips(result, SkipReason.not_a_model)
 
 
-def test_an_adapter_directory_is_skipped(models_dir: Path) -> None:
+def test_an_adapter_directory_is_an_item_not_a_model(models_dir: Path) -> None:
+    """Row 61: an adapter folder is listed as a `lora`, never as a model, and
+    with no base named it applies to nothing in the Library."""
     directory = models_dir / "my-lora"
     directory.mkdir()
     (directory / "adapter_config.json").write_text("{}", encoding="utf-8")
     write_safetensors(directory / "adapter_model.safetensors", {"w": ("F32", [4])})
     result = Scanner().scan([models_dir])
 
-    assert result.models == []
-    assert str(directory) in _skips(result, SkipReason.adapter)
+    assert [m.kind for m in result.models] == [LibraryItemKind.lora]
+    assert result.models[0].path == str(directory)
+    assert result.models[0].lora is not None
+    assert not result.models[0].lora.baseModelIds
+    assert _skips(result, SkipReason.adapter) == []
+
+
+# --- row 61: a language model's LoRA adapters ---------------------------
+
+
+def test_a_gguf_lora_is_an_adapter_of_its_base(models_dir: Path) -> None:
+    """The adapter is listed as a `lora` of the GGUF models its shape fits,
+    every quant of the base, and not of a model of another shape. Its base
+    is found by shape although its metadata names a path nobody has."""
+    base_q4 = write_gguf(models_dir / "tiny-Q4_K_M.gguf", llama_kv(blocks=6, width=64, name="Tiny"))
+    base_q8 = write_gguf(models_dir / "tiny-Q8_0.gguf", llama_kv(blocks=6, width=64, name="Tiny"))
+    other = write_gguf(models_dir / "other.gguf", llama_kv(blocks=8, width=64, name="Other"))
+    lora = write_gguf_adapter(
+        models_dir / "loras" / "shakespeare.gguf",
+        blocks=6,
+        width=64,
+        rank=16,
+        base="content/stories15M_MOE",
+    )
+
+    result = Scanner().scan([models_dir])
+    by_path = {m.path: m for m in result.models}
+
+    adapter = by_path[str(lora)]
+    assert adapter.kind == LibraryItemKind.lora
+    assert adapter.lora is not None
+    assert adapter.lora.task == ModelTask.text
+    assert adapter.lora.rank == 16
+    assert adapter.lora.baseModel == "content/stories15M_MOE"
+    assert adapter.lora.baseModelIds == sorted([model_id(base_q4), model_id(base_q8)])
+    assert model_id(other) not in adapter.lora.baseModelIds
+    for path in (base_q4, base_q8, other):
+        assert by_path[str(path)].kind == LibraryItemKind.model
+
+
+def test_a_safetensors_adapter_is_listed(models_dir: Path) -> None:
+    """A PEFT adapter folder is a `lora` of the model its config names, with
+    the rank its config gives; it used to be skipped as `adapter`."""
+    base = write_hf_model(models_dir / "Tiny-Chat")
+    directory = models_dir / "tiny-chat-pirate"
+    directory.mkdir()
+    (directory / "adapter_config.json").write_text(
+        json.dumps(
+            {
+                "base_model_name_or_path": "someone/Tiny-Chat",
+                "peft_type": "LORA",
+                "task_type": "CAUSAL_LM",
+                "r": 8,
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_safetensors(
+        directory / "adapter_model.safetensors",
+        {
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": ("F32", [8, 32]),
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": ("F32", [32, 8]),
+        },
+    )
+
+    result = Scanner().scan([models_dir])
+    by_path = {m.path: m for m in result.models}
+
+    adapter = by_path[str(directory)]
+    assert adapter.kind == LibraryItemKind.lora
+    assert adapter.format == ModelFormat.safetensors
+    assert adapter.lora is not None
+    assert adapter.lora.task == ModelTask.text
+    assert adapter.lora.rank == 8
+    assert adapter.lora.baseModel == "someone/Tiny-Chat"
+    assert adapter.lora.baseModelIds == [model_id(base)]
+    assert adapter.sizeBytes and adapter.sizeBytes > 0
+    assert by_path[str(base)].kind in (None, LibraryItemKind.model)
+    assert _skips(result, SkipReason.adapter) == []
+
+
+def test_an_image_lora_has_no_language_model_base(models_dir: Path) -> None:
+    """The base match decides: an image LoRA is never listed under a
+    language model, whatever its shape."""
+    write_gguf(models_dir / "tiny.gguf", llama_kv(blocks=6, width=64, name="Tiny"))
+    image_lora = write_safetensors(
+        models_dir / "style.safetensors",
+        {
+            "lora_unet_down_blocks_0_attentions_0.lora_down.weight": ("F32", [4, 8]),
+            "lora_unet_down_blocks_0_attentions_0.lora_up.weight": ("F32", [8, 4]),
+        },
+        metadata={"ss_base_model_version": "sdxl_base_v1-0"},
+    )
+
+    result = Scanner().scan([models_dir])
+    lora = next(m for m in result.models if m.path == str(image_lora))
+
+    assert lora.kind == LibraryItemKind.lora
+    assert lora.lora is not None
+    assert lora.lora.task == ModelTask.image_generation
+    assert not lora.lora.baseModelIds
 
 
 def test_embedding_safetensors_is_flagged(models_dir: Path) -> None:
@@ -487,12 +592,15 @@ def test_a_realistic_mixed_tree(models_dir: Path) -> None:
     result = Scanner().scan([models_dir])
     by_name = {m.name: m for m in result.models}
 
-    assert set(by_name) == {"llama-Q4_K_M", "nomic.Q4_K_M", "mistral"}
+    assert set(by_name) == {"llama-Q4_K_M", "nomic.Q4_K_M", "mistral", "my-lora"}
     assert by_name["llama-Q4_K_M"].capabilities.vision is True
     assert by_name["nomic.Q4_K_M"].capabilities.embedding is True
     assert by_name["mistral"].format == ModelFormat.safetensors
+    # Row 61: the adapter is an item, never a model.
+    assert by_name["my-lora"].kind == LibraryItemKind.lora
+    assert by_name["my-lora"].lora is not None and by_name["my-lora"].lora.rank == 8
     assert len(_skips(result, SkipReason.projector)) == 1
-    assert len(_skips(result, SkipReason.adapter)) == 1
+    assert _skips(result, SkipReason.adapter) == []
 
 
 def test_a_cached_model_is_named_after_its_repo(models_dir: Path) -> None:
@@ -616,13 +724,14 @@ def test_a_kev_checkpoint_is_a_decision_model_not_a_skipped_lora(models_dir: Pat
     assert roles["provenance.json"] == "config"
 
 
-def test_a_plain_lora_is_still_skipped(models_dir: Path) -> None:
-    """The adapter skip survives: no decision head, no model."""
+def test_a_plain_lora_is_still_not_a_model(models_dir: Path) -> None:
+    """No decision head, no model: a plain adapter folder is a `lora` item
+    (row 61), never a Kev checkpoint or a model."""
     directory = models_dir / "my-lora"
     directory.mkdir()
     (directory / "adapter_config.json").write_text("{}", encoding="utf-8")
     write_safetensors(directory / "adapter_model.safetensors", {"w": ("F32", [4])})
     result = Scanner().scan([models_dir])
 
-    assert result.models == []
-    assert str(directory) in _skips(result, SkipReason.adapter)
+    assert [(m.path, m.kind) for m in result.models] == [(str(directory), LibraryItemKind.lora)]
+    assert result.models[0].kev is None

@@ -194,7 +194,8 @@ def _profile_users(
     profiles: Iterable[tuple[LibraryModel, Any]], skip: set[str]
 ) -> dict[tuple[Any, ...], list[ModelRef]]:
     """Each file a profile names (row 67a): an image model's slot choices
-    and its LoRA stack, by each of the file's `_marks`. A profile of a model
+    and its LoRA stack, and a language model's adapters (row 61), by each of
+    the file's `_marks`. A profile of a model
     being deleted does not hold anything."""
     out: dict[tuple[Any, ...], list[ModelRef]] = {}
     for owner, profile in profiles:
@@ -203,6 +204,8 @@ def _profile_users(
         named = [
             *(getattr(v, "root", v) for v in (profile.slots or {}).values()),
             *(entry.path for entry in profile.loras or []),
+            # Row 61: a language model's adapters.
+            *(entry.path for entry in getattr(profile, "adapters", None) or []),
         ]
         ref = ModelRef(id=owner.id, name=f"{owner.name} (profile {profile.name})")
         for path in named:

@@ -492,7 +492,8 @@ def refuse_owner_fields(request: Request, spec: Any, previous: Any = None) -> No
 
 def _refuse_parts_outside(spec: Any, previous: Any, roots: list[Any]) -> None:
     """Row 67a: an image model's parts and LoRAs reach the engine as files,
-    as a path flag does, so a new or changed one must lie in a Library folder."""
+    as a path flag does, so a new or changed one must lie in a Library folder.
+    Row 61: a language model's adapters too."""
     before = (getattr(previous, "slots", None) or {}) if previous is not None else {}
     for key, value in (getattr(spec, "slots", None) or {}).items():
         path = getattr(value, "root", value)
@@ -502,6 +503,11 @@ def _refuse_parts_outside(spec: Any, previous: Any, roots: list[Any]) -> None:
     for index, entry in enumerate(getattr(spec, "loras", None) or []):
         if entry.path not in kept:
             _refuse_outside(f"loras[{index}]", entry.path, roots)
+    # Row 61: so are a language model's adapters.
+    kept = {e.path for e in (getattr(previous, "adapters", None) or [])} if previous else set()
+    for index, entry in enumerate(getattr(spec, "adapters", None) or []):
+        if entry.path not in kept:
+            _refuse_outside(f"adapters[{index}]", entry.path, roots)
 
 
 def _refuse_outside(field: str, value: Any, roots: list[Any]) -> None:

@@ -273,6 +273,8 @@ def stocked(
         # Row 67a: an image model's parts and LoRAs are files, as a path flag is.
         ({"slots": {"vae": "/etc/shadow"}}, "slots.vae"),
         ({"loras": [{"path": "/home/me/.ssh/id_ed25519", "weight": 1}]}, "loras[0]"),
+        # Row 61: so are a language model's adapters.
+        ({"adapters": [{"name": "a", "path": "/home/me/.ssh/id_ed25519"}]}, "adapters[0]"),
     ],
 )
 def test_models_cannot_write_a_profile_that_reaches_past_running_a_model(

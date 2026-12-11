@@ -264,6 +264,7 @@ def classify_gguf(
     kv: Mapping[str, Any],
     tensor_names: Sequence[str] | None,
     general_type: str | None,
+    lora_rank: int | None = None,
 ) -> FileKind:
     """What a GGUF is. A language model (a tokenizer or a context length, or
     llama.cpp's `blk.N.` tensors) is `llm` and stays what it was, except a
@@ -279,6 +280,7 @@ def classify_gguf(
             family_source=LoraFamilySource.metadata if arch else None,
             lora_task=ModelTask.text,
             base_model=_text(kv.get("general.base_model.0.name")),
+            rank=lora_rank,
         )
     if names and _starts(names, ("enc.blk.",)) and not _starts(names, ("blk.", "dec.blk.")):
         return FileKind(TEXT_ENCODER, slot="t5xxl", family="t5")

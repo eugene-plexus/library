@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
+from .. import adapters
 from .._generated.models import ModelProfile, ModelProfileList, ModelProfileSpec, Problem
 from ..operations import (
     MODELS,
@@ -37,6 +38,18 @@ def _problem(status_code: int, title: str, detail: str) -> HTTPException:
             component="library",
         ).model_dump(exclude_none=True),
     )
+
+
+def _refuse_adapters(store: StateStore, model_id: str, body: ModelProfileSpec) -> None:
+    """Row 61: the adapters a profile holds must fit its model. Checked here
+    because the library is what knows both files; a mismatch found only
+    when the engine loads costs a start and reads as an engine failure."""
+    model = store.get_model(model_id)
+    if model is None or not body.adapters:
+        return
+    problem = adapters.profile_problem(model, body.engine, body.adapters, store.find_by_path)
+    if problem is not None:
+        raise _problem(status.HTTP_400_BAD_REQUEST, "Adapter does not fit", problem)
 
 
 def _require_model(request: Request, model_id: str) -> StateStore:
@@ -65,6 +78,7 @@ async def list_profiles(request: Request, model_id: str) -> ModelProfileList:
 async def create_profile(request: Request, model_id: str, body: ModelProfileSpec) -> ModelProfile:
     store = _require_model(request, model_id)
     refuse_owner_fields(request, body)
+    _refuse_adapters(store, model_id, body)
     try:
         return store.create_profile(model_id, body)
     except ValueError as exc:
@@ -102,6 +116,7 @@ async def replace_profile(
     previous = store.get_profile(model_id, profile_id)
     body = carry_owner_fields(request, body, previous)
     refuse_owner_fields(request, body, previous)
+    _refuse_adapters(store, model_id, body)
     try:
         updated = store.replace_profile(model_id, profile_id, body)
     except ValueError as exc:

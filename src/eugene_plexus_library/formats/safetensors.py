@@ -47,6 +47,9 @@ from typing import Any
 
 CONFIG_NAME = "config.json"
 ADAPTER_CONFIG_NAME = "adapter_config.json"
+ADAPTER_WEIGHTS_NAME = "adapter_model.safetensors"
+#: An adapter config is a few hundred bytes; one larger than this is not one.
+_ADAPTER_CONFIG_LIMIT = 1 << 20
 INDEX_SUFFIX = ".safetensors.index.json"
 
 # HuggingFace cache directory names that are never a model. `.no_exist`
@@ -372,8 +375,7 @@ def is_adapter_dir(directory: Path, names: set[str]) -> bool:
     Ordering matters. Some adapter directories ship a copy of the base
     model's `config.json`, and some full models ship an adapter
     alongside; requiring the *absence* of base weights is what separates
-    them. Not modelled as a first-class thing at M2 — `--lora` in
-    `extraArgs` covers anyone who needs one now.
+    them. Listed as a `lora` item since row 61 (`read_adapter_config`).
     """
     if ADAPTER_CONFIG_NAME not in names:
         return False
@@ -381,6 +383,19 @@ def is_adapter_dir(directory: Path, names: set[str]) -> bool:
         n.endswith(".safetensors") and not n.startswith("adapter_model") for n in names
     )
     return not has_base_weights
+
+
+def read_adapter_config(directory: Path) -> dict[str, Any]:
+    """`adapter_config.json` as a dict, or `{}` when it cannot be read: an
+    adapter whose config is unreadable is still listed, with no base named."""
+    path = directory / ADAPTER_CONFIG_NAME
+    try:
+        if path.stat().st_size > _ADAPTER_CONFIG_LIMIT:
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def hf_repo_id(directory: Path) -> str | None:
