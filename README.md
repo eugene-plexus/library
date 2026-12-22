@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **This repository has been consolidated into the unified monorepo [`eugene-plexus/eugene-plexus`](https://github.com/eugene-plexus/eugene-plexus)** (now under [`packages/library/`](https://github.com/eugene-plexus/eugene-plexus/tree/main/packages/library)), with full commit history preserved.
+> All active development, issues, pull requests, and releases happen in **[`eugene-plexus/eugene-plexus`](https://github.com/eugene-plexus/eugene-plexus)**.
+
 # Eugene Plexus — `library`
 
 [![CI](https://github.com/eugene-plexus/library/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/eugene-plexus/library/actions/workflows/ci.yml)
